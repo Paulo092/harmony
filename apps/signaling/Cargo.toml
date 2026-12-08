@@ -1,13 +1,13 @@
 [package]
-name = "telap2p-signaling"
-description = "TelaP2P signaling server (WebSocket) and invite page"
+name = "harmony-signaling"
+description = "Harmony signaling server (WebSocket) and invite page"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-telap2p-protocol.workspace = true
+harmony-protocol.workspace = true
 
 anyhow.workspace = true
 axum.workspace = true

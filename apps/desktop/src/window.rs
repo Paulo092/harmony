@@ -7,16 +7,18 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use telap2p_media::gst;
-use telap2p_media::session::{HostEnd, HostEvent, ViewerEnd, ViewerEvent};
-use telap2p_protocol::PeerId;
+use harmony_media::gst;
+use harmony_media::session::{HostEnd, HostEvent, ViewerEnd, ViewerEvent, VoiceControl};
+use harmony_media::voice::Microphone;
+use harmony_protocol::PeerId;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
-use telap2p_audio_patchbay::{AppKey, AudioApp, Patchbay};
+use harmony_audio_patchbay::{AppKey, AudioApp, Patchbay};
 
 use crate::host::{self, AudioChoice, HostOptions, HostUpdate};
 use crate::viewer::{self, ViewerUpdate};
+use crate::voice_panel::VoicePanel;
 
 const HOME: &str = "home";
 const MAX_NAME_CHARS: usize = 32;
@@ -44,7 +46,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     toasts.set_child(Some(&nav));
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("TelaP2P")
+        .title("Harmony")
         .default_width(960)
         .default_height(640)
         .content(&toasts)
@@ -78,7 +80,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     if let Some(link) = link {
         nav.push(&join_page(&ui, Some(&link)));
         let name = valid_name(&default_name()).unwrap_or_else(|| "Viewer".into());
-        match video_page(&ui, link, name) {
+        match video_page(&ui, link, name, Microphone::Default) {
             Ok(page) => nav.push(&page),
             Err(err) => ui.error("Não foi possível abrir o vídeo", &err.to_string()),
         }
@@ -126,7 +128,7 @@ fn home_page(ui: &Ui) -> adw::NavigationPage {
 
     let status = adw::StatusPage::builder()
         .icon_name("video-display-symbolic")
-        .title("TelaP2P")
+        .title("Harmony")
         .description("Transmita sua tela com áudio, direto entre os computadores.")
         .child(&buttons)
         .build();
@@ -139,7 +141,7 @@ fn home_page(ui: &Ui) -> adw::NavigationPage {
         let ui = ui.clone();
         move |_| ui.nav.push(&join_page(&ui, None))
     });
-    page("TelaP2P", Some(HOME), &status, true)
+    page("Harmony", Some(HOME), &status, true)
 }
 
 // ---------------------------------------------------------------- host ----
@@ -154,9 +156,11 @@ fn host_setup_page(ui: &Ui) -> adw::NavigationPage {
         .model(&gtk::StringList::new(&["720p", "1080p"]))
         .selected(1)
         .build();
+    let mic = microphone_row();
     let group = adw::PreferencesGroup::new();
     group.add(&name);
     group.add(&quality);
+    group.add(&mic);
     let audio = AudioControls::new(&AudioChoice::Everything);
 
     let start = pill("Começar a transmitir", true);
@@ -187,6 +191,7 @@ fn host_setup_page(ui: &Ui) -> adw::NavigationPage {
                 name,
                 audio: choice,
                 max_height: if quality.selected() == 0 { 720 } else { 1080 },
+                microphone: chosen_microphone(&mic),
             };
             ui.nav.push(&host_live_page(&ui, options));
         }
@@ -222,7 +227,7 @@ impl AudioControls {
             .title("Som")
             .model(&gtk::StringList::new(&[
                 "Sem áudio",
-                "Todo o computador (menos o TelaP2P)",
+                "Todo o computador (menos o Harmony)",
                 "Só os apps escolhidos",
             ]))
             .selected(match initial {
@@ -235,7 +240,7 @@ impl AudioControls {
         group.add(&mode);
         let apps = adw::PreferencesGroup::builder()
             .title("Apps")
-            .description("Aparecem os apps tocando som agora. O TelaP2P nunca entra.")
+            .description("Aparecem os apps tocando som agora. O Harmony nunca entra.")
             .visible(mode.selected() == MODE_ONLY)
             .build();
         let chosen: BTreeSet<AppKey> = match initial {
@@ -395,14 +400,15 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
         .build();
     link_group.add(&link_row);
 
-    let viewers_group = adw::PreferencesGroup::builder()
-        .title("Quem está assistindo")
-        .visible(false)
-        .build();
-    let nobody = adw::ActionRow::builder()
-        .title("Ninguém entrou ainda")
-        .build();
-    viewers_group.add(&nobody);
+    let (voice_tx, mut voice_rx) = unbounded_channel::<VoiceControl>();
+    let voice = VoicePanel::new(
+        "Quem está assistindo",
+        "Ninguém entrou ainda",
+        options.microphone != Microphone::None,
+        voice_tx,
+    );
+    voice.people.set_visible(false);
+    voice.mic_group.set_visible(false);
 
     // Same controls as the setup page; enabled once the audio is running.
     let audio = AudioControls::new(&options.audio);
@@ -415,7 +421,8 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
     let content = column(&[
         preparing.upcast_ref(),
         link_group.upcast_ref(),
-        viewers_group.upcast_ref(),
+        voice.people.upcast_ref(),
+        voice.mic_group.upcast_ref(),
         audio.group.upcast_ref(),
         audio.apps.upcast_ref(),
         stop.upcast_ref(),
@@ -447,11 +454,18 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
     audio.connect_changed(move |choice| {
         let _ = handle.audio.send(choice);
     });
+    // The panel's controls go to the session.
+    let session_voice = handle.voice;
+    glib::spawn_future_local(async move {
+        while let Some(control) = voice_rx.recv().await {
+            let _ = session_voice.send(control);
+        }
+    });
     glib::spawn_future_local({
         let ui = ui.clone();
         let audio = audio.clone();
         async move {
-            let mut rows: BTreeMap<PeerId, adw::ActionRow> = BTreeMap::new();
+            let mut names: BTreeMap<PeerId, String> = BTreeMap::new();
             while let Some(update) = rx.recv().await {
                 match update {
                     HostUpdate::Status(text) => status.set_label(text),
@@ -465,34 +479,35 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
                         preparing.set_visible(false);
                         link_row.set_subtitle(&invite);
                         link_group.set_visible(true);
-                        viewers_group.set_visible(true);
+                        voice.people.set_visible(true);
+                        voice.mic_group.set_visible(true);
                     }
                     HostUpdate::Event(HostEvent::ViewerJoined { peer, name }) => {
-                        let row = adw::ActionRow::builder()
-                            .title(&name)
-                            .subtitle("Conectando…")
-                            .build();
-                        viewers_group.add(&row);
-                        rows.insert(peer, row);
-                        nobody.set_visible(false);
+                        voice.add(peer, &name);
+                        voice.set_status(peer, "Conectando…");
                         ui.toast(&format!("{name} entrou na sala"));
+                        names.insert(peer, name);
                     }
                     HostUpdate::Event(HostEvent::ViewerConnected { peer }) => {
-                        if let Some(row) = rows.get(&peer) {
-                            row.set_subtitle("Assistindo");
-                        }
+                        voice.set_status(peer, "Assistindo");
                     }
                     HostUpdate::Event(HostEvent::ViewerInterrupted { peer }) => {
-                        if let Some(row) = rows.get(&peer) {
-                            row.set_subtitle("Conexão instável…");
-                        }
+                        voice.set_status(peer, "Conexão instável…");
+                    }
+                    HostUpdate::Event(HostEvent::ViewerUnreachable { peer }) => {
+                        let name = names.remove(&peer).unwrap_or_else(|| "alguém".into());
+                        ui.error(
+                            &format!("Não deu para conectar a {name}"),
+                            &unreachable_explanation(),
+                        );
                     }
                     HostUpdate::Event(HostEvent::ViewerLeft { peer }) => {
-                        if let Some(row) = rows.remove(&peer) {
-                            viewers_group.remove(&row);
+                        voice.remove(peer);
+                        if let Some(name) = names.remove(&peer) {
+                            ui.toast(&format!("{name} saiu"));
                         }
-                        nobody.set_visible(rows.is_empty());
                     }
+                    HostUpdate::Event(HostEvent::Voice(event)) => voice.update(&event),
                     HostUpdate::Event(HostEvent::SignalingLost) => ui.toast(
                         "A sala saiu da internet: quem já assiste continua, ninguém novo entra",
                     ),
@@ -525,9 +540,11 @@ fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         .title("Seu nome")
         .text(default_name())
         .build();
+    let mic = microphone_row();
     let group = adw::PreferencesGroup::new();
     group.add(&link_row);
     group.add(&name);
+    group.add(&mic);
     let join = pill("Entrar", true);
     let content = column(&[group.upcast_ref(), join.upcast_ref()]);
 
@@ -543,7 +560,7 @@ fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
                 ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
                 return;
             };
-            match video_page(&ui, link, name) {
+            match video_page(&ui, link, name, chosen_microphone(&mic)) {
                 Ok(page) => ui.nav.push(&page),
                 Err(err) => ui.error("Não foi possível abrir o vídeo", &err.to_string()),
             }
@@ -552,7 +569,12 @@ fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     page("Entrar numa sala", None, &clamped(&content), true)
 }
 
-fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::NavigationPage> {
+fn video_page(
+    ui: &Ui,
+    link: String,
+    name: String,
+    microphone: Microphone,
+) -> anyhow::Result<adw::NavigationPage> {
     // The sink hands frames to GTK through a paintable created here, on the
     // main thread.
     let sink = gst::ElementFactory::make("gtk4paintablesink").build()?;
@@ -579,9 +601,67 @@ fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::Naviga
         .icon_name("view-fullscreen-symbolic")
         .tooltip_text("Tela cheia (duplo clique no vídeo)")
         .build();
+    // Voice: microphone toggle and a popover with everyone's volume.
+    let (voice_tx, mut voice_rx) = unbounded_channel::<VoiceControl>();
+    let voice = VoicePanel::new(
+        "Na sala",
+        "Ninguém ainda",
+        microphone != Microphone::None,
+        voice_tx.clone(),
+    );
+    let mic_toggle = gtk::ToggleButton::builder()
+        .icon_name("audio-input-microphone-symbolic")
+        .tooltip_text("Ligar ou desligar seu microfone")
+        .active(voice.has_mic())
+        .sensitive(voice.has_mic())
+        .build();
+    voice
+        .mic_switch()
+        .bind_property("active", &mic_toggle, "active")
+        .bidirectional()
+        .sync_create()
+        .build();
+    mic_toggle.connect_active_notify(|button| {
+        button.set_icon_name(if button.is_active() {
+            "audio-input-microphone-symbolic"
+        } else {
+            "microphone-sensitivity-muted-symbolic"
+        });
+    });
+    let transmission = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
+    transmission.set_value(1.0);
+    transmission.add_mark(1.0, gtk::PositionType::Bottom, None);
+    transmission.set_width_request(140);
+    transmission.set_valign(gtk::Align::Center);
+    transmission.connect_value_changed({
+        let voice_tx = voice_tx.clone();
+        move |scale| {
+            let _ = voice_tx.send(VoiceControl::SetTransmissionVolume(scale.value()));
+        }
+    });
+    let transmission_row = adw::ActionRow::builder()
+        .title("Som da transmissão")
+        .build();
+    transmission_row.add_suffix(&transmission);
+    let transmission_group = adw::PreferencesGroup::builder().title("Volume").build();
+    transmission_group.add(&transmission_row);
+    let popover_content = column(&[
+        transmission_group.upcast_ref(),
+        voice.mic_group.upcast_ref(),
+        voice.people.upcast_ref(),
+    ]);
+    popover_content.set_width_request(380);
+    let people = gtk::MenuButton::builder()
+        .icon_name("system-users-symbolic")
+        .tooltip_text("Volume e quem está na sala")
+        .popover(&gtk::Popover::builder().child(&popover_content).build())
+        .build();
+
     let header = adw::HeaderBar::new();
     header.pack_start(&leave);
     header.pack_end(&fullscreen);
+    header.pack_end(&people);
+    header.pack_end(&mic_toggle);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&overlay));
@@ -635,7 +715,14 @@ fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::Naviga
     });
 
     let (tx, mut rx) = unbounded_channel();
-    ui.state.borrow_mut().stop = Some(viewer::start(link, name, sink, tx));
+    let handle = viewer::start(link, name, microphone, sink, tx);
+    ui.state.borrow_mut().stop = Some(handle.stop);
+    let session_voice = handle.voice;
+    glib::spawn_future_local(async move {
+        while let Some(control) = voice_rx.recv().await {
+            let _ = session_voice.send(control);
+        }
+    });
     let page = page("Assistindo", None, &toolbar, false);
     glib::spawn_future_local({
         let ui = ui.clone();
@@ -643,10 +730,16 @@ fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::Naviga
         async move {
             while let Some(update) = rx.recv().await {
                 match update {
-                    ViewerUpdate::Event(ViewerEvent::Joined { host_name }) => {
+                    ViewerUpdate::Event(ViewerEvent::Joined { host, host_name }) => {
                         page.set_title(&format!("Tela de {host_name}"));
                         status.set_label(&format!("Conectando a {host_name}…"));
+                        voice.add(host, &format!("{host_name} (transmitindo)"));
                     }
+                    ViewerUpdate::Event(ViewerEvent::PeerJoined { peer, name }) => {
+                        voice.add(peer, &name);
+                    }
+                    ViewerUpdate::Event(ViewerEvent::PeerLeft { peer }) => voice.remove(peer),
+                    ViewerUpdate::Event(ViewerEvent::Voice(event)) => voice.update(&event),
                     ViewerUpdate::Event(ViewerEvent::Connected) => status.set_visible(false),
                     ViewerUpdate::Event(ViewerEvent::Interrupted) => {
                         status.set_label("Conexão instável…");
@@ -661,6 +754,10 @@ fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::Naviga
                             Ok(ViewerEnd::RoomClosed { .. }) => {
                                 ui.toast("Quem transmitia encerrou a transmissão")
                             }
+                            Ok(ViewerEnd::Unreachable) => ui.error(
+                                "Não deu para conectar a quem transmite",
+                                &unreachable_explanation(),
+                            ),
                             Ok(ViewerEnd::ConnectionLost) => {
                                 ui.error(
                                     "Conexão perdida",
@@ -681,6 +778,37 @@ fn video_page(ui: &Ui, link: String, name: String) -> anyhow::Result<adw::Naviga
 }
 
 // ------------------------------------------------------------- helpers ----
+
+/// Why a direct connection never opened, and what to try (pt-BR).
+fn unreachable_explanation() -> String {
+    "O Harmony liga os computadores direto, sem passar por servidor. A rede de um dos \
+     lados (a sua ou a da outra pessoa) bloqueia esse tipo de conexão: acontece com \
+     algumas operadoras e redes de empresa ou faculdade.\n\n\
+     O que tentar:\n\
+     • outra rede, como o roteador do celular, em um dos lados;\n\
+     • uma VPN direta entre os dois computadores, como o Tailscale (grátis), e \
+     transmitir de novo com ela ligada."
+        .into()
+}
+
+fn microphone_row() -> adw::ComboRow {
+    adw::ComboRow::builder()
+        .title("Microfone")
+        .subtitle("Para conversar durante a transmissão")
+        .model(&gtk::StringList::new(&[
+            "Microfone padrão do sistema",
+            "Nenhum (só ouvir)",
+        ]))
+        .build()
+}
+
+fn chosen_microphone(row: &adw::ComboRow) -> Microphone {
+    if row.selected() == 0 {
+        Microphone::Default
+    } else {
+        Microphone::None
+    }
+}
 
 /// A page with a header bar (only the home and setup pages can go back).
 fn page(

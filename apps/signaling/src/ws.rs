@@ -3,7 +3,7 @@ use std::sync::{MutexGuard, PoisonError};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
-use telap2p_protocol::{ClientMessage, ErrorCode, PeerId, RoomId, ServerMessage};
+use harmony_protocol::{ClientMessage, ErrorCode, PeerId, RoomId, ServerMessage};
 use tokio::sync::mpsc;
 
 use crate::AppState;

@@ -3,12 +3,13 @@
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
-use telap2p_audio_patchbay::{AppKey, Rules};
-use telap2p_capture::{PortalCapture, SessionKind};
-use telap2p_media::encoder::H264Encoder;
-use telap2p_media::sender::{AudioSource, SenderConfig, VideoSource};
-use telap2p_media::session::{HostEnd, HostEvent, HostSession, run_host};
-use telap2p_media::system_audio::SystemAudio;
+use harmony_audio_patchbay::{AppKey, Rules};
+use harmony_capture::{PortalCapture, SessionKind};
+use harmony_media::encoder::H264Encoder;
+use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
+use harmony_media::session::{HostEnd, HostEvent, HostSession, run_host};
+use harmony_media::system_audio::SystemAudio;
+use harmony_media::voice::Microphone;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -27,26 +28,48 @@ enum Audio {
     Test,
 }
 
+/// Microphone for the voice chat.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Mic {
+    /// Listen only.
+    None,
+    /// The system's default input.
+    Default,
+    /// Quiet test tone.
+    Test,
+}
+
+impl Mic {
+    fn microphone(self, source: Option<String>) -> Microphone {
+        match (self, source) {
+            (Self::None, _) => Microphone::None,
+            (Self::Default, Some(source)) => Microphone::Target(source),
+            (Self::Default, None) => Microphone::Default,
+            (Self::Test, _) => Microphone::Test,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
-#[command(about = "Share your screen in a new TelaP2P room")]
+#[command(about = "Share your screen in a new Harmony room")]
 struct Args {
     /// Signaling WebSocket URL.
     #[arg(
         long,
-        env = "TELAP2P_SIGNALING_URL",
+        env = "HARMONY_SIGNALING_URL",
         default_value = "ws://127.0.0.1:8080/ws"
     )]
     server: String,
     /// Base URL for the https invite link.
     #[arg(
         long,
-        env = "TELAP2P_PUBLIC_URL",
+        env = "HARMONY_PUBLIC_URL",
         default_value = "http://127.0.0.1:8080"
     )]
     public_url: String,
     #[arg(long, value_enum, default_value_t = Source::Auto)]
     source: Source,
-    /// `system`: every app's sound except TelaP2P's (or only `--app`s).
+    /// `system`: every app's sound except Harmony's (or only `--app`s).
     #[arg(long, value_enum, default_value_t = Audio::System)]
     audio: Audio,
     /// Only share this app's sound (binary, Flatpak id or app name);
@@ -66,8 +89,15 @@ struct Args {
     encoder: Option<String>,
     #[arg(long, default_value = "Host")]
     name: String,
+    /// Voice chat microphone.
+    #[arg(long, value_enum, default_value_t = Mic::None)]
+    mic: Mic,
+    /// With `--mic default`: a specific PipeWire source (`node.name`, see
+    /// `wpctl status`) instead of the system default.
+    #[arg(long, value_name = "NODE")]
+    mic_source: Option<String>,
     /// Portal restore token printed by a previous run (skips the dialog).
-    #[arg(long, env = "TELAP2P_RESTORE_TOKEN")]
+    #[arg(long, env = "HARMONY_RESTORE_TOKEN")]
     restore_token: Option<String>,
 }
 
@@ -79,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    telap2p_media::init()?;
+    harmony_media::init()?;
 
     let encoder = match &args.encoder {
         Some(name) => H264Encoder::from_factory_name(name)
@@ -100,7 +130,7 @@ async fn main() -> anyhow::Result<()> {
             .context("screen capture was not granted")?;
         if let Some(token) = portal.restore_token() {
             tracing::info!(
-                "to skip the portal dialog next time: export TELAP2P_RESTORE_TOKEN={token}"
+                "to skip the portal dialog next time: export HARMONY_RESTORE_TOKEN={token}"
             );
         }
         Some(portal)
@@ -137,13 +167,18 @@ async fn main() -> anyhow::Result<()> {
                     println!(
                         "\nSala criada. Mande este link para quem vai assistir:\n  {invite}\n"
                     );
-                    println!("Quem assiste (v0.1): telap2p-recv {invite}\n");
+                    println!("Quem assiste (v0.1): harmony-recv {invite}\n");
                 }
                 HostEvent::ViewerJoined { name, .. } => println!("{name} entrou na sala."),
+                HostEvent::ViewerUnreachable { .. } => println!(
+                    "Não foi possível conectar direto a um espectador: a rede de um dos lados \
+                     bloqueia conexões diretas."
+                ),
                 HostEvent::ViewerConnected { .. }
                 | HostEvent::ViewerInterrupted { .. }
                 | HostEvent::ViewerLeft { .. }
                 | HostEvent::SignalingLost => {}
+                HostEvent::Voice(event) => tracing::info!(?event, "voice"),
             }
         }
     });
@@ -160,9 +195,13 @@ async fn main() -> anyhow::Result<()> {
             max_height: args.max_height,
             fps: args.fps,
             bitrate_kbps: args.bitrate,
+            microphone: args.mic.microphone(args.mic_source),
         },
     };
-    let end = run_host(session, events_tx, async {
+    // No voice controls on the command line; the sender stays alive so the
+    // channel never closes.
+    let (_controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    let end = run_host(session, events_tx, controls_rx, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await;

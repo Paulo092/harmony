@@ -1,4 +1,4 @@
-//! Signaling protocol spoken between the TelaP2P app and the signaling server.
+//! Signaling protocol spoken between the Harmony app and the signaling server.
 //!
 //! Every message is a JSON object tagged by its `type` field. Clients send
 //! [`ClientMessage`]; the server sends [`ServerMessage`]. Peer-to-peer messages

@@ -1,5 +1,5 @@
-//! GStreamer pipelines for TelaP2P: the host's send pipeline (one `webrtcbin`
-//! per viewer) and the viewer's receive pipeline.
+//! GStreamer pipelines for Harmony: the host's send pipeline (one `webrtcbin`
+//! per viewer), the viewer's receive pipeline, and the voice chat both share.
 
 pub mod encoder;
 pub mod ice;
@@ -9,9 +9,10 @@ pub mod sender;
 pub mod session;
 pub mod system_audio;
 mod util;
+pub mod voice;
 
 pub use gstreamer as gst;
-use telap2p_protocol::PeerId;
+use harmony_protocol::PeerId;
 
 /// State of the direct connection to a peer, as ICE reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

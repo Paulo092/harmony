@@ -2,7 +2,7 @@
 
 use gst::prelude::*;
 use gstreamer as gst;
-use telap2p_protocol::IceServer;
+use harmony_protocol::IceServer;
 
 /// `webrtcbin` takes `stun://host:port` and
 /// `turn://user:pass@host:port?transport=udp`.
@@ -78,7 +78,7 @@ mod tests {
                     "turn:turn.example.org:3478?transport=udp".into(),
                     "turns:turn.example.org:5349".into(),
                 ],
-                username: Some("1700003600:telap2p".into()),
+                username: Some("1700003600:harmony".into()),
                 credential: Some("c0VSmmYsnFEZPrSQ2ZKoOOKn/PY=".into()),
             },
         ]);
@@ -86,8 +86,8 @@ mod tests {
         assert_eq!(
             ice.turn,
             vec![
-                "turn://1700003600%3Atelap2p:c0VSmmYsnFEZPrSQ2ZKoOOKn%2FPY%3D@turn.example.org:3478?transport=udp",
-                "turns://1700003600%3Atelap2p:c0VSmmYsnFEZPrSQ2ZKoOOKn%2FPY%3D@turn.example.org:5349",
+                "turn://1700003600%3Aharmony:c0VSmmYsnFEZPrSQ2ZKoOOKn%2FPY%3D@turn.example.org:3478?transport=udp",
+                "turns://1700003600%3Aharmony:c0VSmmYsnFEZPrSQ2ZKoOOKn%2FPY%3D@turn.example.org:5349",
             ]
         );
     }

@@ -6,8 +6,8 @@ use gst_webrtc::{WebRTCICEConnectionState, WebRTCSDPType, WebRTCSessionDescripti
 use gstreamer as gst;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
-use telap2p_protocol::client::SignalingSender;
-use telap2p_protocol::{ClientMessage, PeerId};
+use harmony_protocol::client::SignalingSender;
+use harmony_protocol::{ClientMessage, PeerId};
 
 use crate::{MediaError, PeerEvent, PeerEvents, PeerLink};
 
@@ -118,6 +118,24 @@ pub(crate) fn set_remote(
     let desc = WebRTCSessionDescription::new(kind, sdp);
     webrtc.emit_by_name::<()>("set-remote-description", &[&desc, &None::<gst::Promise>]);
     Ok(())
+}
+
+/// Like [`set_remote`], but returns once webrtcbin has applied it (its
+/// transceivers then exist).
+pub(crate) fn set_remote_and_wait(
+    webrtc: &gst::Element,
+    kind: WebRTCSDPType,
+    sdp: &str,
+) -> Result<(), MediaError> {
+    let sdp =
+        gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).map_err(|_| MediaError::InvalidSdp)?;
+    let desc = WebRTCSessionDescription::new(kind, sdp);
+    let promise = gst::Promise::new();
+    webrtc.emit_by_name::<()>("set-remote-description", &[&desc, &promise]);
+    match promise.wait() {
+        gst::PromiseResult::Replied => Ok(()),
+        _ => Err(MediaError::InvalidSdp),
+    }
 }
 
 pub(crate) fn add_candidate(webrtc: &gst::Element, mline: u32, candidate: &str) {

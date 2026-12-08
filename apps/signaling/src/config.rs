@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use telap2p_protocol::IceServer;
+use harmony_protocol::IceServer;
 
 use crate::turn;
 
@@ -23,26 +23,26 @@ pub struct TurnConfig {
 const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 impl Config {
-    /// Reads `TELAP2P_BIND`, `TELAP2P_STUN_URLS`, `TELAP2P_TURN_URLS`,
-    /// `TELAP2P_TURN_SECRET` and `TELAP2P_TURN_TTL_SECS`.
+    /// Reads `HARMONY_BIND`, `HARMONY_STUN_URLS`, `HARMONY_TURN_URLS`,
+    /// `HARMONY_TURN_SECRET` and `HARMONY_TURN_TTL_SECS`.
     pub fn from_env() -> anyhow::Result<Self> {
-        let bind = var("TELAP2P_BIND")
+        let bind = var("HARMONY_BIND")
             .unwrap_or_else(|| "127.0.0.1:8080".into())
             .parse()
-            .context("TELAP2P_BIND must be host:port")?;
+            .context("HARMONY_BIND must be host:port")?;
         // Unset: public Google STUN (docs/contexto.md). Set but empty: none.
-        let stun_urls = match env::var("TELAP2P_STUN_URLS") {
-            Ok(_) => list("TELAP2P_STUN_URLS"),
+        let stun_urls = match env::var("HARMONY_STUN_URLS") {
+            Ok(_) => list("HARMONY_STUN_URLS"),
             Err(_) => vec![DEFAULT_STUN_URL.to_owned()],
         };
-        let turn_urls = list("TELAP2P_TURN_URLS");
-        let turn = match (turn_urls.is_empty(), var("TELAP2P_TURN_SECRET")) {
+        let turn_urls = list("HARMONY_TURN_URLS");
+        let turn = match (turn_urls.is_empty(), var("HARMONY_TURN_SECRET")) {
             (true, None) => None,
             (false, Some(secret)) => {
-                let ttl = var("TELAP2P_TURN_TTL_SECS")
+                let ttl = var("HARMONY_TURN_TTL_SECS")
                     .map(|s| s.parse::<u64>())
                     .transpose()
-                    .context("TELAP2P_TURN_TTL_SECS must be a number of seconds")?
+                    .context("HARMONY_TURN_TTL_SECS must be a number of seconds")?
                     .unwrap_or(3600);
                 Some(TurnConfig {
                     urls: turn_urls,
@@ -50,7 +50,7 @@ impl Config {
                     ttl: Duration::from_secs(ttl),
                 })
             }
-            _ => bail!("set both TELAP2P_TURN_URLS and TELAP2P_TURN_SECRET, or neither"),
+            _ => bail!("set both HARMONY_TURN_URLS and HARMONY_TURN_SECRET, or neither"),
         };
         if turn.is_none() {
             tracing::info!("TURN disabled: media only flows directly between peers");

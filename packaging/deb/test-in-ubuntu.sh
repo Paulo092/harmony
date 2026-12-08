@@ -13,8 +13,8 @@
 set -euo pipefail
 
 link=${1:-}
-deb=$(ls dist/telap2p_*_amd64.deb 2>/dev/null | sort -V | tail -n 1 || true)
-[[ -n $deb ]] || { echo "no dist/telap2p_*_amd64.deb: build it first" >&2; exit 1; }
+deb=$(ls dist/harmony_*_amd64.deb 2>/dev/null | sort -V | tail -n 1 || true)
+[[ -n $deb ]] || { echo "no dist/harmony_*_amd64.deb: build it first" >&2; exit 1; }
 runtime=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}
 
 check='
@@ -22,22 +22,23 @@ set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq "/dist/$DEB" gstreamer1.0-tools >/dev/null
-echo "installed: $(dpkg-query -W -f="\${Package} \${Version}" telap2p)"
+echo "installed: $(dpkg-query -W -f="\${Package} \${Version}" harmony)"
 echo "gstreamer: $(dpkg-query -W -f="\${Version}" libgstreamer1.0-0)"
 missing=0
 for e in webrtcbin nicesrc dtlssrtpdec srtpdec rtph264depay h264parse avdec_h264 \
          rtpopusdepay opusdec audioconvert audioresample videoconvert \
-         autovideosink pipewiresink pipewiresrc ximagesrc x264enc opusenc; do
+         autovideosink pipewiresink pipewiresrc ximagesrc x264enc opusenc \
+         webrtcdsp webrtcechoprobe level audiomixer volume; do
   if gst-inspect-1.0 --exists "$e" 2>/dev/null; then echo "  ok      $e"
   else echo "  MISSING $e"; missing=1; fi
 done
-telap2p-send --help >/dev/null
-telap2p-recv --help >/dev/null
-command -v telap2p >/dev/null && echo "  ok      telap2p (desktop app)"
+harmony-send --help >/dev/null
+harmony-recv --help >/dev/null
+command -v harmony >/dev/null && echo "  ok      harmony (desktop app)"
 [ $missing = 0 ] && echo "all required elements present" || exit 1
 if [ -n "$LINK" ]; then
   echo "watching $LINK (close the video window or Ctrl+C to stop)"
-  exec telap2p-recv "$LINK"
+  exec harmony-recv "$LINK"
 fi
 '
 

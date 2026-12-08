@@ -1,9 +1,12 @@
 //! Viewer session as the window runs it: the video goes to the window's
 //! `gtk4paintablesink`, the audio to its own PipeWire stream.
 
-use telap2p_media::gst;
-use telap2p_media::receiver::ReceiverConfig;
-use telap2p_media::session::{SessionError, ViewerEnd, ViewerEvent, ViewerSession, run_viewer};
+use harmony_media::gst;
+use harmony_media::receiver::ReceiverConfig;
+use harmony_media::session::{
+    SessionError, ViewerEnd, ViewerEvent, ViewerSession, VoiceControl, run_viewer,
+};
+use harmony_media::voice::Microphone;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -15,15 +18,24 @@ pub enum ViewerUpdate {
     Finished(Result<ViewerEnd, String>),
 }
 
-/// Starts watching in the background; send on the returned channel (or drop
-/// it) to stop.
+/// Controls a running viewer session.
+pub struct ViewerHandle {
+    /// Send (or drop) to stop.
+    pub stop: oneshot::Sender<()>,
+    /// Mute, voice and transmission volumes.
+    pub voice: UnboundedSender<VoiceControl>,
+}
+
+/// Starts watching in the background.
 pub fn start(
     link: String,
     name: String,
+    microphone: Microphone,
     video_sink: gst::Element,
     ui: UnboundedSender<ViewerUpdate>,
-) -> oneshot::Sender<()> {
+) -> ViewerHandle {
     let (stop_tx, stop_rx) = oneshot::channel();
+    let (voice_tx, voice_rx) = unbounded_channel();
     runtime().spawn(async move {
         let session = ViewerSession {
             link,
@@ -31,6 +43,7 @@ pub fn start(
             name,
             receiver: ReceiverConfig {
                 video_sink: Some(video_sink),
+                microphone,
                 ..ReceiverConfig::default()
             },
         };
@@ -41,7 +54,7 @@ pub fn start(
                 let _ = forward.send(ViewerUpdate::Event(event));
             }
         });
-        let result = run_viewer(session, events_tx, async move {
+        let result = run_viewer(session, events_tx, voice_rx, async move {
             let _ = stop_rx.await;
         })
         .await
@@ -51,17 +64,20 @@ pub fn start(
         });
         let _ = ui.send(ViewerUpdate::Finished(result));
     });
-    stop_tx
+    ViewerHandle {
+        stop: stop_tx,
+        voice: voice_tx,
+    }
 }
 
 fn describe(err: &SessionError) -> String {
     match err {
-        SessionError::Link(_) => "Esse link não é um convite do TelaP2P.".into(),
+        SessionError::Link(_) => "Esse link não é um convite do Harmony.".into(),
         SessionError::Signaling(_) => "Não foi possível falar com a sala. Confira o link: \
              o endereço muda toda vez que quem transmite abre uma sala nova."
             .into(),
         SessionError::Refused { code, .. } => {
-            use telap2p_protocol::ErrorCode;
+            use harmony_protocol::ErrorCode;
             match code {
                 ErrorCode::RoomNotFound => {
                     "Essa sala não existe mais. Peça um link novo a quem transmite.".into()

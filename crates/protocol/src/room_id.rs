@@ -3,8 +3,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// URL scheme registered by the desktop app (`telap2p://sala/<id>`).
-pub const APP_SCHEME: &str = "telap2p";
+/// URL scheme registered by the desktop app: `harmony://<host>/s/<id>`, the
+/// `https://<host>/s/<id>` invite with the scheme swapped, so it still says
+/// which server holds the room (a Quick Tunnel address changes every time).
+pub const APP_SCHEME: &str = "harmony";
 
 const ID_BYTES: usize = 16;
 const ID_CHARS: usize = ID_BYTES * 2;
@@ -13,7 +15,7 @@ const ID_CHARS: usize = ID_BYTES * 2;
 pub enum RoomIdError {
     #[error("room id must be {ID_CHARS} hexadecimal characters")]
     Invalid,
-    #[error("link is not a TelaP2P invite")]
+    #[error("link is not a Harmony invite")]
     NotAnInvite,
     #[error("could not generate a random room id: {0}")]
     Random(#[from] getrandom::Error),
@@ -35,9 +37,10 @@ impl RoomId {
         &self.0
     }
 
-    /// Link that opens the desktop app directly.
-    pub fn app_url(&self) -> String {
-        format!("{APP_SCHEME}://sala/{}", self.0)
+    /// Link that opens the desktop app directly, for the room on `host`
+    /// (`example.org`, `127.0.0.1:8080`).
+    pub fn app_url(&self, host: &str) -> String {
+        format!("{APP_SCHEME}://{host}/s/{}", self.0)
     }
 
     /// Shareable `https` invite served by the signaling server.
@@ -45,11 +48,15 @@ impl RoomId {
         format!("{}/s/{}", base_url.trim_end_matches('/'), self.0)
     }
 
-    /// Accepts `telap2p://sala/<id>`, `https://<host>/s/<id>` or a bare id.
+    /// Accepts `harmony://<host>/s/<id>`, `https://<host>/s/<id>`, the
+    /// older host-less `harmony://sala/<id>`, or a bare id.
     pub fn from_link(link: &str) -> Result<Self, RoomIdError> {
         let link = link.trim();
-        let id = if let Some(rest) = link.strip_prefix(&format!("{APP_SCHEME}://sala/")) {
-            rest
+        let id = if let Some(rest) = link.strip_prefix(&format!("{APP_SCHEME}://")) {
+            match rest.rsplit_once("/s/") {
+                Some((_, id)) => id,
+                None => rest.strip_prefix("sala/").ok_or(RoomIdError::NotAnInvite)?,
+            }
         } else if link.starts_with("https://") || link.starts_with("http://") {
             link.rsplit_once("/s/")
                 .map(|(_, id)| id)
@@ -62,17 +69,37 @@ impl RoomId {
     }
 }
 
-/// Signaling WebSocket URL implied by an `http(s)://<host>/s/<id>` invite:
-/// the server that serves the invite page also serves `/ws`. Returns `None`
-/// for `telap2p://` links and bare ids, which carry no host.
+/// Signaling WebSocket URL implied by an invite: the server that serves the
+/// invite page at `<host>/s/<id>` also serves `<host>/ws`. `harmony://`
+/// links mean `wss`, except on this machine (tests without a tunnel).
+/// Returns `None` for links that carry no host (bare ids).
 pub fn signaling_url_from_invite(link: &str) -> Option<String> {
     let link = link.trim();
-    let (scheme, rest) = match link.strip_prefix("https://") {
-        Some(rest) => ("wss", rest),
-        None => ("ws", link.strip_prefix("http://")?),
+    let app_prefix = format!("{APP_SCHEME}://");
+    let (scheme, rest) = if let Some(rest) = link.strip_prefix("https://") {
+        ("wss", rest)
+    } else if let Some(rest) = link.strip_prefix("http://") {
+        ("ws", rest)
+    } else {
+        let rest = link.strip_prefix(&app_prefix)?;
+        let host = rest.split('/').next().unwrap_or_default();
+        (if is_loopback(host) { "ws" } else { "wss" }, rest)
     };
     let (base, _) = rest.rsplit_once("/s/")?;
     (!base.is_empty()).then(|| format!("{scheme}://{base}/ws"))
+}
+
+/// `localhost`, `127.x.x.x` or `[::1]`, with or without a port.
+fn is_loopback(host: &str) -> bool {
+    let name = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .map(|h| format!("{h}]"))
+            .unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or_default().to_owned()
+    };
+    name == "localhost" || name == "[::1]" || name.starts_with("127.")
 }
 
 impl FromStr for RoomId {
@@ -126,8 +153,10 @@ mod tests {
     fn parses_all_link_forms() {
         let id: RoomId = ID.parse().unwrap();
         for link in [
-            format!("telap2p://sala/{ID}"),
-            format!("telap2p://sala/{ID}/"),
+            format!("harmony://sala/{ID}"),
+            format!("harmony://sala/{ID}/"),
+            format!("harmony://abc.trycloudflare.com/s/{ID}"),
+            format!("harmony://127.0.0.1:8080/s/{ID}"),
             format!("https://tela.example.org/s/{ID}"),
             format!("https://tela.example.org/s/{ID}?x=1#y"),
             format!("  {}  ", ID.to_ascii_uppercase()),
@@ -139,7 +168,8 @@ mod tests {
     #[test]
     fn rejects_bad_links() {
         assert!(RoomId::from_link("https://tela.example.org/x/abc").is_err());
-        assert!(RoomId::from_link("telap2p://sala/xyz").is_err());
+        assert!(RoomId::from_link("harmony://sala/xyz").is_err());
+        assert!(RoomId::from_link(&format!("harmony://x/{ID}")).is_err());
         assert!(RoomId::from_link(&format!("{ID}0")).is_err());
     }
 
@@ -158,7 +188,18 @@ mod tests {
             Some("wss://example.org/tela/ws")
         );
         assert_eq!(
-            signaling_url_from_invite(&format!("telap2p://sala/{ID}")),
+            signaling_url_from_invite(&format!("harmony://abc.trycloudflare.com/s/{ID}"))
+                .as_deref(),
+            Some("wss://abc.trycloudflare.com/ws")
+        );
+        for local in ["127.0.0.1:8080", "localhost:8080", "[::1]:8080"] {
+            assert_eq!(
+                signaling_url_from_invite(&format!("harmony://{local}/s/{ID}")).as_deref(),
+                Some(format!("ws://{local}/ws").as_str())
+            );
+        }
+        assert_eq!(
+            signaling_url_from_invite(&format!("harmony://sala/{ID}")),
             None
         );
         assert_eq!(signaling_url_from_invite(ID), None);
@@ -167,7 +208,10 @@ mod tests {
     #[test]
     fn builds_links() {
         let id: RoomId = ID.parse().unwrap();
-        assert_eq!(id.app_url(), format!("telap2p://sala/{ID}"));
+        assert_eq!(
+            id.app_url("abc.trycloudflare.com"),
+            format!("harmony://abc.trycloudflare.com/s/{ID}")
+        );
         assert_eq!(
             id.invite_url("https://tela.example.org/"),
             format!("https://tela.example.org/s/{ID}")

@@ -1,7 +1,7 @@
 //! Screen capture sources: the xdg-desktop-portal ScreenCast (Wayland, and X11
 //! when available) and a plain X11 fallback.
 //!
-//! This crate only obtains the capture handles; `telap2p-media` turns them
+//! This crate only obtains the capture handles; `harmony-media` turns them
 //! into GStreamer sources (`pipewiresrc fd=… path=…` or `ximagesrc`).
 
 use std::env;

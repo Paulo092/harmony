@@ -1,10 +1,10 @@
-# Builds the telap2p .deb for Ubuntu 24.04+ / Zorin OS 18+ (v0.1.1).
+# Builds the harmony .deb for Ubuntu 24.04+ / Zorin OS 18+ (v0.1.1).
 # Built inside Ubuntu 24.04 so the binaries link against its glibc and
 # GStreamer 1.24; a .deb built on a newer distro would not start there.
 #
 # From the repository root:
 #   docker build -f packaging/deb/Dockerfile --output dist .
-# Result: dist/telap2p_<version>-1_amd64.deb
+# Result: dist/harmony_<version>-1_amd64.deb
 
 FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
@@ -21,8 +21,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && cargo install cargo-deb --locked
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p telap2p-media -p telap2p-signaling -p telap2p-desktop \
-    && cargo deb -p telap2p-media --no-build --output /out/
+RUN cargo build --release --locked -p harmony-media -p harmony-signaling -p harmony-desktop \
+    && cargo deb -p harmony-media --no-build --output /out/
 
 FROM scratch
 COPY --from=build /out/ /

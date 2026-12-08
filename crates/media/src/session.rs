@@ -2,26 +2,31 @@
 //! the room, drive the pipeline from signaling and ICE events, and report
 //! progress as events.
 //!
+//! Voice chat runs inside both sessions: they take [`VoiceControl`] commands
+//! (mute, volumes) and report [`VoiceEvent`]s (who is speaking, who muted).
+//!
 //! The signaling server is only needed to set connections up. Once a peer is
 //! connected, losing it changes nothing for the media; a session ends when
 //! the direct connection itself ends (ICE `Failed`, ~30 s after the other
 //! side vanishes) or when asked to stop.
 
+use std::collections::HashSet;
 use std::future::Future;
 
 use futures_util::StreamExt;
 use gst::prelude::*;
 use gstreamer as gst;
-use telap2p_protocol::client::{self, ClientError};
-use telap2p_protocol::{
+use harmony_protocol::client::{self, ClientError};
+use harmony_protocol::{
     ClientMessage, ErrorCode, PeerId, Role, RoomId, RoomIdError, ServerMessage,
     signaling_url_from_invite,
 };
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::ice::WebrtcIce;
 use crate::receiver::{Receiver, ReceiverConfig};
 use crate::sender::{Sender, SenderConfig};
+use crate::voice::{Speaker, SpeakingTracker};
 use crate::{MediaError, PeerEvent, PeerLink};
 
 /// Signaling server used when nothing else says where it is.
@@ -45,6 +50,50 @@ pub enum SessionError {
     UnexpectedReply,
     #[error("pipeline error: {0}")]
     Pipeline(String),
+}
+
+// --------------------------------------------------------------- voice ----
+
+/// Commands from the user while a session runs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceControl {
+    /// Own microphone.
+    SetMuted(bool),
+    /// Someone's voice volume, 0.0–2.0 (1.0 is unchanged).
+    SetVolume { peer: PeerId, volume: f64 },
+    /// Viewer only: the transmission's audio, 0.0–2.0.
+    SetTransmissionVolume(f64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceEvent {
+    /// Started or stopped speaking (measured locally from the audio level).
+    Speaking { who: Speaker, speaking: bool },
+    /// Someone else muted or unmuted their microphone.
+    Muted { peer: PeerId, muted: bool },
+}
+
+/// Voice state shared by both session loops.
+struct VoiceState {
+    muted: bool,
+    speaking: SpeakingTracker,
+}
+
+impl VoiceState {
+    fn new() -> Self {
+        Self {
+            muted: false,
+            speaking: SpeakingTracker::default(),
+        }
+    }
+
+    /// Tells a newcomer (and, harmlessly, everyone else) that we are muted;
+    /// `mute` messages are not replayed by the server.
+    fn greet(&self, signaling: &client::SignalingSender) {
+        if self.muted {
+            signaling.send(ClientMessage::Mute { muted: true });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- host ----
@@ -78,8 +127,15 @@ pub enum HostEvent {
     ViewerLeft {
         peer: PeerId,
     },
+    /// The direct connection to this viewer never opened: a network on one
+    /// side blocks P2P (no TURN relay to fall back on). Followed by
+    /// [`HostEvent::ViewerLeft`].
+    ViewerUnreachable {
+        peer: PeerId,
+    },
     /// Connected viewers keep watching; nobody new can join.
     SignalingLost,
+    Voice(VoiceEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +151,7 @@ pub enum HostEnd {
 pub async fn run_host(
     session: HostSession,
     events: UnboundedSender<HostEvent>,
+    mut controls: UnboundedReceiver<VoiceControl>,
     stop: impl Future<Output = ()>,
 ) -> Result<HostEnd, SessionError> {
     let emit = |event| {
@@ -120,8 +177,20 @@ pub async fn run_host(
 
     let mut joined = false;
     let mut signaling_up = true;
+    let mut voice = VoiceState::new();
+    // Viewers whose direct connection opened at least once.
+    let mut reached: HashSet<PeerId> = HashSet::new();
     let end = loop {
         tokio::select! {
+            Some(control) = controls.recv() => match control {
+                VoiceControl::SetMuted(muted) => {
+                    voice.muted = muted;
+                    sender.set_muted(muted);
+                    signaling.send(ClientMessage::Mute { muted });
+                }
+                VoiceControl::SetVolume { peer, volume } => sender.set_volume(peer, volume),
+                VoiceControl::SetTransmissionVolume(_) => {}
+            },
             msg = incoming.recv(), if signaling_up => match msg {
                 None if joined && sender.viewer_count() > 0 => {
                     signaling_up = false;
@@ -140,13 +209,20 @@ pub async fn run_host(
                 Some(ServerMessage::Error { code, message }) => {
                     tracing::warn!(?code, "server error: {message}");
                 }
+                Some(ServerMessage::Mute { from, muted }) => {
+                    emit(HostEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
+                }
                 Some(other) => {
                     match &other {
-                        ServerMessage::PeerJoined { peer_id, name } => emit(HostEvent::ViewerJoined {
-                            peer: *peer_id,
-                            name: name.clone(),
-                        }),
+                        ServerMessage::PeerJoined { peer_id, name } => {
+                            emit(HostEvent::ViewerJoined {
+                                peer: *peer_id,
+                                name: name.clone(),
+                            });
+                            voice.greet(&signaling);
+                        }
                         ServerMessage::PeerLeft { peer_id, .. } => {
+                            voice.speaking.forget(*peer_id);
                             emit(HostEvent::ViewerLeft { peer: *peer_id });
                         }
                         _ => {}
@@ -157,24 +233,37 @@ pub async fn run_host(
                 }
             },
             Some(PeerEvent { peer, link }) = peers.recv() => match link {
-                PeerLink::Connected => emit(HostEvent::ViewerConnected { peer }),
+                PeerLink::Connected => {
+                    reached.insert(peer);
+                    emit(HostEvent::ViewerConnected { peer });
+                }
                 PeerLink::Disconnected => {
                     tracing::warn!(%peer, "viewer connection interrupted; waiting for it to recover");
                     emit(HostEvent::ViewerInterrupted { peer });
                 }
                 PeerLink::Failed => {
-                    tracing::info!(%peer, "viewer connection lost");
+                    if reached.remove(&peer) {
+                        tracing::info!(%peer, "viewer connection lost");
+                    } else {
+                        tracing::warn!(%peer, "no direct connection to the viewer was possible");
+                        emit(HostEvent::ViewerUnreachable { peer });
+                    }
                     emit(HostEvent::ViewerLeft { peer });
                     if !signaling_up && sender.viewer_count() <= 1 {
                         // Last viewer: stopping the whole pipeline below tears
                         // it down; an async removal would race with the exit.
                         break Ok(HostEnd::Alone);
                     }
+                    voice.speaking.forget(peer);
                     sender.remove_viewer(peer);
                 }
             },
             Some(msg) = bus.next() => match bus_outcome(&msg) {
-                BusOutcome::Continue => {}
+                BusOutcome::Continue => {
+                    if let Some((who, speaking)) = voice.speaking.update(&msg) {
+                        emit(HostEvent::Voice(VoiceEvent::Speaking { who, speaking }));
+                    }
+                }
                 BusOutcome::Eos => break Ok(HostEnd::EndOfStream),
                 BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
             },
@@ -190,7 +279,7 @@ pub async fn run_host(
 // -------------------------------------------------------------- viewer ----
 
 pub struct ViewerSession {
-    /// `telap2p://sala/<id>`, `https://<host>/s/<id>` or a bare room id.
+    /// `harmony://sala/<id>`, `https://<host>/s/<id>` or a bare room id.
     pub link: String,
     /// Explicit signaling URL; see [`signaling_url_for`] for the default.
     pub server: Option<String>,
@@ -201,6 +290,7 @@ pub struct ViewerSession {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerEvent {
     Joined {
+        host: PeerId,
         host_name: String,
     },
     Connected,
@@ -208,6 +298,15 @@ pub enum ViewerEvent {
     Interrupted,
     /// The transmission continues over the direct connection.
     SignalingLost,
+    /// Another viewer is in the room (already there, or just arrived).
+    PeerJoined {
+        peer: PeerId,
+        name: String,
+    },
+    PeerLeft {
+        peer: PeerId,
+    },
+    Voice(VoiceEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,16 +318,19 @@ pub enum ViewerEnd {
     },
     /// The direct connection to the host is gone.
     ConnectionLost,
+    /// The direct connection to the host never opened: a network on one
+    /// side blocks P2P (no TURN relay to fall back on).
+    Unreachable,
     EndOfStream,
 }
 
 /// Signaling server for a viewer: the explicit `server`, else the one implied
-/// by an `https` invite, else `$TELAP2P_SIGNALING_URL`, else the local default.
+/// by an `https` invite, else `$HARMONY_SIGNALING_URL`, else the local default.
 pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
     server
         .map(str::to_owned)
         .or_else(|| signaling_url_from_invite(link))
-        .or_else(|| std::env::var("TELAP2P_SIGNALING_URL").ok())
+        .or_else(|| std::env::var("HARMONY_SIGNALING_URL").ok())
         .unwrap_or_else(|| DEFAULT_SIGNALING_URL.into())
 }
 
@@ -237,6 +339,7 @@ pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
 pub async fn run_viewer(
     session: ViewerSession,
     events: UnboundedSender<ViewerEvent>,
+    mut controls: UnboundedReceiver<VoiceControl>,
     stop: impl Future<Output = ()>,
 ) -> Result<ViewerEnd, SessionError> {
     let emit = |event| {
@@ -263,8 +366,15 @@ pub async fn run_viewer(
                 .ok_or(SessionError::NoHost)?;
             tracing::info!(host = %host.name, "joined room");
             emit(ViewerEvent::Joined {
+                host: host.peer_id,
                 host_name: host.name.clone(),
             });
+            for other in peers.iter().filter(|p| p.role == Role::Viewer) {
+                emit(ViewerEvent::PeerJoined {
+                    peer: other.peer_id,
+                    name: other.name.clone(),
+                });
+            }
             (host.peer_id, ice_servers)
         }
         Some(ServerMessage::Error { code, message }) => {
@@ -294,8 +404,20 @@ pub async fn run_viewer(
     // `connected`: ever connected; `link_up`: connected right now.
     let mut connected = false;
     let mut link_up = false;
+    let mut voice = VoiceState::new();
     let end = loop {
         tokio::select! {
+            Some(control) = controls.recv() => match control {
+                VoiceControl::SetMuted(muted) => {
+                    voice.muted = muted;
+                    receiver.set_muted(muted);
+                    signaling.send(ClientMessage::Mute { muted });
+                }
+                VoiceControl::SetVolume { peer, volume } => receiver.set_volume(peer, volume),
+                VoiceControl::SetTransmissionVolume(volume) => {
+                    receiver.set_transmission_volume(volume);
+                }
+            },
             msg = incoming.recv(), if signaling_up => match msg {
                 None if connected => {
                     signaling_up = false;
@@ -307,13 +429,36 @@ pub async fn run_viewer(
                 Some(ServerMessage::Error { code, message }) => {
                     tracing::warn!(?code, "server error: {message}");
                 }
+                Some(ServerMessage::Mute { from, muted }) => {
+                    emit(ViewerEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
+                }
                 Some(other) => {
+                    match &other {
+                        ServerMessage::PeerJoined { peer_id, name } => {
+                            emit(ViewerEvent::PeerJoined { peer: *peer_id, name: name.clone() });
+                            voice.greet(&signaling);
+                        }
+                        ServerMessage::PeerLeft { peer_id, .. } => {
+                            voice.speaking.forget(*peer_id);
+                            emit(ViewerEvent::PeerLeft { peer: *peer_id });
+                        }
+                        _ => {}
+                    }
                     if let Err(err) = receiver.handle(&other) {
                         tracing::warn!("{err}");
                     }
                 }
             },
-            Some(PeerEvent { link, .. }) = peers.recv() => match link {
+            Some(PeerEvent { peer, link }) = peers.recv() => match link {
+                // Voice-only connections to other viewers.
+                _ if peer != host => {
+                    if link == PeerLink::Failed {
+                        tracing::info!(%peer, "voice connection with a viewer lost");
+                        voice.speaking.forget(peer);
+                        receiver.remove_voice_peer(peer);
+                        emit(ViewerEvent::PeerLeft { peer });
+                    }
+                }
                 // ICE reports both `connected` and `completed`.
                 PeerLink::Connected if !link_up => {
                     connected = true;
@@ -326,10 +471,18 @@ pub async fn run_viewer(
                     tracing::warn!("connection to the host interrupted; waiting for it to recover");
                     emit(ViewerEvent::Interrupted);
                 }
-                PeerLink::Failed => break Ok(ViewerEnd::ConnectionLost),
+                PeerLink::Failed if connected => break Ok(ViewerEnd::ConnectionLost),
+                PeerLink::Failed => {
+                    tracing::warn!("no direct connection to the host was possible");
+                    break Ok(ViewerEnd::Unreachable);
+                }
             },
             Some(msg) = bus.next() => match bus_outcome(&msg) {
-                BusOutcome::Continue => {}
+                BusOutcome::Continue => {
+                    if let Some((who, speaking)) = voice.speaking.update(&msg) {
+                        emit(ViewerEvent::Voice(VoiceEvent::Speaking { who, speaking }));
+                    }
+                }
                 BusOutcome::Eos => break Ok(ViewerEnd::EndOfStream),
                 BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
             },

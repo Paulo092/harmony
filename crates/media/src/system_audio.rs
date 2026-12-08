@@ -1,8 +1,8 @@
 //! System audio for the host: the `audio-patchbay` virtual source when
 //! PipeWire allows it, else the default sink's monitor (which also carries
-//! TelaP2P's own sound, so the user is warned).
+//! Harmony's own sound, so the user is warned).
 
-use telap2p_audio_patchbay::{NODE_NAME, Patchbay, Rules};
+use harmony_audio_patchbay::{NODE_NAME, Patchbay, Rules};
 
 use crate::sender::AudioSource;
 
@@ -27,7 +27,7 @@ impl SystemAudio {
             Err(err) => {
                 tracing::warn!(
                     "audio patchbay unavailable ({err}); capturing everything on the speakers, \
-                     TelaP2P's own sound included"
+                     Harmony's own sound included"
                 );
                 Self {
                     source: AudioSource::SinkMonitor,
@@ -37,7 +37,7 @@ impl SystemAudio {
         }
     }
 
-    /// Whether only the chosen apps (and never TelaP2P) are captured.
+    /// Whether only the chosen apps (and never Harmony) are captured.
     pub fn is_filtered(&self) -> bool {
         self.patchbay.is_some()
     }

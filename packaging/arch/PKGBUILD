@@ -1,10 +1,10 @@
-# TelaP2P v0.1.1 native package for Arch Linux.
+# Harmony v0.1.1 native package for Arch Linux.
 # Builds from this repository checkout (no published source yet):
 #   cd packaging/arch && makepkg -si
 # When the repository is published, switch to a git/tarball source for AUR.
 
-pkgname=telap2p
-pkgver=0.2.0
+pkgname=harmony
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='P2P screen sharing for Linux with system audio'
 arch=('x86_64')
@@ -15,6 +15,9 @@ depends=(
   gst-plugins-bad gst-plugins-bad-libs gst-plugins-ugly gst-libav
   gst-plugin-pipewire gst-plugin-va libnice
 )
+# The project was called TelaP2P (package `telap2p`) up to 0.3.0.
+conflicts=('telap2p')
+replaces=('telap2p')
 optdepends=(
   'xdg-desktop-portal: screen capture on Wayland'
   'cloudflared: share over the internet without an account'
@@ -27,20 +30,20 @@ _root="$(realpath "$startdir/../..")"
 build() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked -p telap2p-media -p telap2p-signaling -p telap2p-desktop
+  cargo build --release --locked -p harmony-media -p harmony-signaling -p harmony-desktop
 }
 
 check() {
   cd "$_root"
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo test --release --locked -p telap2p-protocol -p telap2p-audio-patchbay -p telap2p-desktop
+  cargo test --release --locked -p harmony-protocol -p harmony-audio-patchbay -p harmony-desktop
 }
 
 package() {
   local bin
-  for bin in telap2p telap2p-send telap2p-recv telap2p-signaling; do
+  for bin in harmony harmony-send harmony-recv harmony-signaling; do
     install -Dm755 "$srcdir/target/release/$bin" "$pkgdir/usr/bin/$bin"
   done
-  install -Dm644 "$_root/apps/desktop/data/io.github.telap2p.TelaP2P.desktop" \
+  install -Dm644 "$_root/apps/desktop/data/io.github.harmony.Harmony.desktop" \
     -t "$pkgdir/usr/share/applications/"
 }

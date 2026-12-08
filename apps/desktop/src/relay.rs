@@ -1,8 +1,8 @@
-//! Where the host's room lives: a local `telap2p-signaling` process exposed
+//! Where the host's room lives: a local `harmony-signaling` process exposed
 //! through a Cloudflare Quick Tunnel (no account; new address every run).
 //!
-//! `TELAP2P_SIGNALING_URL` + `TELAP2P_PUBLIC_URL` skip both and use an
-//! existing server; `TELAP2P_NO_TUNNEL=1` keeps the server local (tests on
+//! `HARMONY_SIGNALING_URL` + `HARMONY_PUBLIC_URL` skip both and use an
+//! existing server; `HARMONY_NO_TUNNEL=1` keeps the server local (tests on
 //! one machine).
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -28,7 +28,7 @@ pub struct Relay {
 impl Relay {
     pub async fn start() -> anyhow::Result<Self> {
         if let (Some(server), Some(public_url)) =
-            (env("TELAP2P_SIGNALING_URL"), env("TELAP2P_PUBLIC_URL"))
+            (env("HARMONY_SIGNALING_URL"), env("HARMONY_PUBLIC_URL"))
         {
             return Ok(Self {
                 server,
@@ -39,15 +39,15 @@ impl Relay {
 
         let port = free_port()?;
         let signaling = Command::new(signaling_binary())
-            .env("TELAP2P_BIND", format!("127.0.0.1:{port}"))
+            .env("HARMONY_BIND", format!("127.0.0.1:{port}"))
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .context("could not start telap2p-signaling")?;
+            .context("could not start harmony-signaling")?;
         let server = format!("ws://127.0.0.1:{port}/ws");
         let local = format!("http://127.0.0.1:{port}");
 
-        if env("TELAP2P_NO_TUNNEL").is_some() {
+        if env("HARMONY_NO_TUNNEL").is_some() {
             return Ok(Self {
                 server,
                 public_url: local,
@@ -128,14 +128,14 @@ fn tunnel_url(line: &str) -> Option<String> {
     url.ends_with(".trycloudflare.com").then(|| url.to_owned())
 }
 
-/// `telap2p-signaling` next to this binary (installed packages, `cargo
+/// `harmony-signaling` next to this binary (installed packages, `cargo
 /// build`), else from `PATH`.
 fn signaling_binary() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("telap2p-signaling")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("harmony-signaling")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("telap2p-signaling"))
+        .unwrap_or_else(|| PathBuf::from("harmony-signaling"))
 }
 
 fn free_port() -> anyhow::Result<u16> {
@@ -152,8 +152,8 @@ fn env(name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// `cargo test -p telap2p-desktop -- --ignored` (needs cloudflared,
-    /// internet and `telap2p-signaling` built next to the test binary or
+    /// `cargo test -p harmony-desktop -- --ignored` (needs cloudflared,
+    /// internet and `harmony-signaling` built next to the test binary or
     /// on PATH).
     #[tokio::test]
     #[ignore = "needs cloudflared and internet access"]
@@ -161,7 +161,7 @@ mod tests {
         let relay = Relay::start().await.expect("relay starts");
         assert!(relay.public_url.ends_with(".trycloudflare.com"));
         let wss = relay.public_url.replacen("https://", "wss://", 1) + "/ws";
-        telap2p_protocol::client::connect(&wss)
+        harmony_protocol::client::connect(&wss)
             .await
             .expect("signaling reachable through the tunnel");
     }

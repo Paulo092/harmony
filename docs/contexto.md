@@ -1,20 +1,22 @@
-# Contexto do projeto TelaP2P
+# Contexto do projeto Harmony
+
+O projeto se chamava TelaP2P até a v0.3.0 (renomeado em 2026-12-07); binários, crates, variáveis `HARMONY_*`, o nó `harmony-share` e a propriedade `harmony.stream` seguem o nome novo.
 
 Design doc completo (com diagrama, anterior à retirada do player web — este arquivo prevalece): https://claude.ai/artifact/46jPyWYEnrCDkwNTdi6ojJ
 
 ## O que é
-TelaP2P é um app desktop para Linux que transmite tela e áudio do sistema para até 4 espectadores, com chat de voz entre todos, direto entre os pares via WebRTC. Quem transmite e quem assiste usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
+Harmony é um app desktop para Linux que transmite tela e áudio do sistema para até 4 espectadores, com chat de voz entre todos, direto entre os pares via WebRTC. Quem transmite e quem assiste usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
 
-Por que a voz é embutida: a voz recebida é tocada pelo próprio processo do TelaP2P, e o `audio-patchbay` sempre exclui o PID do TelaP2P. Assim a voz da chamada nunca entra no stream de áudio do sistema, sem o usuário configurar nada — com um app de voz separado (Discord, Mumble), ele teria de lembrar de excluí-lo.
+Por que a voz é embutida: a voz recebida é tocada pelo próprio processo do Harmony, e o `audio-patchbay` sempre exclui o PID do Harmony. Assim a voz da chamada nunca entra no stream de áudio do sistema, sem o usuário configurar nada — com um app de voz separado (Discord, Mumble), ele teria de lembrar de excluí-lo.
 
 ## Problema que resolve
-No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o Discord não transmitia áudio do sistema no Linux (o cliente oficial passou a oferecer "compartilhar áudio do sistema" no Linux/Wayland a partir de nov/2024, sem detalhes públicos da implementação). A solução aberta e documentada é a do Vesktop com a biblioteca venmic: criar um microfone virtual no PipeWire, ligar a ele as saídas dos apps escolhidos e usar esse microfone como faixa de áudio do stream. O TelaP2P adota essa abordagem.
+No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o Discord não transmitia áudio do sistema no Linux (o cliente oficial passou a oferecer "compartilhar áudio do sistema" no Linux/Wayland a partir de nov/2024, sem detalhes públicos da implementação). A solução aberta e documentada é a do Vesktop com a biblioteca venmic: criar um microfone virtual no PipeWire, ligar a ele as saídas dos apps escolhidos e usar esse microfone como faixa de áudio do stream. O Harmony adota essa abordagem.
 
 ## Escopo da v1
 - Transmitir tela ou janela em Wayland (via portal) e X11 (portal ou XShm), até 1080p/30 fps (60 opcional), latência alvo < 300 ms.
-- Áudio: "Sem áudio", "Todo o sistema (exceto TelaP2P)" ou "Apps específicos". Estéreo, sem eco.
+- Áudio: "Sem áudio", "Todo o sistema (exceto Harmony)" ou "Apps específicos". Estéreo, sem eco.
 - Chat de voz entre todos (host + até 4 espectadores): mudo, volume por pessoa, indicador de quem fala. A voz nunca entra no stream de áudio do sistema.
-- Um app só para os dois papéis (Transmitir / Entrar numa sala), aberto pelo esquema `telap2p://`.
+- Um app só para os dois papéis (Transmitir / Entrar numa sala), aberto pelo esquema `harmony://`.
 - Salas por link de convite; até 4 espectadores; conexão sempre direta entre os computadores (sem relay TURN).
 - Fora do escopo: chat de texto, contas, gravação/histórico, mais de 4 espectadores, player web/navegador, app para Windows/macOS, controle remoto.
 
@@ -23,9 +25,9 @@ No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o D
 APP DE QUEM TRANSMITE (Linux)
 [Tela/janela] → Portal ScreenCast (fd + node id) ─┐
                                                    ├→ Pipeline GStreamer → webrtcbin (1 por espectador)
-[Apps com som] → audio-patchbay (nó virtual, exclui PID do TelaP2P) ─┘
+[Apps com som] → audio-patchbay (nó virtual, exclui PID do Harmony) ─┘
 [Microfone] → webrtcdsp → Opus voz  (mesma conexão, faixa própria, 2 sentidos)
-Vozes recebidas → nó de saída do próprio TelaP2P (fora do stream)
+Vozes recebidas → nó de saída do próprio Harmony (fora do stream)
 
         ══ SRTP P2P: vídeo + áudio do sistema →, voz ⇄ ══
 
@@ -44,12 +46,12 @@ Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN 
 | Linguagem | Rust em tudo (núcleo, app, servidor) |
 | Mídia/WebRTC | GStreamer 1.24+ via `gstreamer-rs`, elemento `webrtcbin`, envio e recepção |
 | Portal | crate `ashpd`; guardar `restore_token` |
-| Áudio | crate `pipewire` (libpipewire); nó `Audio/Source/Virtual` chamado `telap2p-share`, 48 kHz, estéreo, F32 |
+| Áudio | crate `pipewire` (libpipewire); nó `Audio/Source/Virtual` chamado `harmony-share`, 48 kHz, estéreo, F32 |
 | UI (host e espectador) | GTK4 + libadwaita via `gtk4-rs`; vídeo recebido com `gtk4paintablesink` (gst-plugins-rs), linkado no binário pelo crate `gst-plugin-gtk4` (não há pacote confirmado no Ubuntu 24.04). Base mínima: GTK 4.14 e libadwaita 1.5 (Ubuntu 24.04). Motivo: o app desenha o vídeo, e o sink entrega direto à janela, sem depender do WebRTC de uma webview (instável no WebKitGTK). Tauri foi descartado por isso |
-| Abertura por link | Esquema `telap2p://sala/<id>` registrado no `.desktop` (`MimeType=x-scheme-handler/telap2p`); convite sempre em `https://<host>/s/<id>`: página estática que só redireciona para `telap2p://sala/<id>` e mostra como instalar o app (não toca mídia) |
+| Abertura por link | Esquema `harmony://<host>/s/<id>` registrado no `.desktop` (`MimeType=x-scheme-handler/harmony`): o mesmo endereço do convite com outro esquema, porque o endereço do túnel muda a cada sala e o app precisa saber onde ela está (decisão de 2026-12-07; antes era `harmony://sala/<id>`, sem servidor, ainda aceito). O app usa `wss://<host>/ws`, ou `ws://` quando o host é a própria máquina. Convite sempre em `https://<host>/s/<id>`: página estática que monta o link `harmony://` no navegador a partir do próprio endereço (atrás do túnel o servidor só vê `localhost`), redireciona para ele e mostra como instalar o app (não toca mídia) |
 | Sinalização | `axum` + WebSocket + `tokio`; serve também a página estática de convite |
 | TURN/STUN | Sem TURN: a mídia só trafega direto entre os computadores (decisão de 2026-12-07; custo: sem conexão quando os NATs dos dois lados são simétricos/restritivos). STUN público configurável (padrão `stun:stun.l.google.com:19302`). O suporte a TURN (credenciais REST, coturn) continua no código, desligado; só é ativado se essa decisão for revista |
-| Hospedagem da sinalização | Qualquer host com WebSocket. Sem conta: servidor na máquina do host exposto por Cloudflare Quick Tunnel (`cloudflared tunnel --url http://localhost:8080`, endereço muda a cada uso); o app sobe os dois sozinho ao transmitir e o host se conecta ao servidor local, não pelo túnel. O DNS de um endereço novo pode levar ~1 min para resolver (cache negativo do provedor), então o cliente tenta conectar por até 90 s. STUN padrão no servidor quando `TELAP2P_STUN_URLS` não está definida. Com conta: plano grátis do Render (dorme após 15 min parado) |
+| Hospedagem da sinalização | Qualquer host com WebSocket. Sem conta: servidor na máquina do host exposto por Cloudflare Quick Tunnel (`cloudflared tunnel --url http://localhost:8080`, endereço muda a cada uso); o app sobe os dois sozinho ao transmitir e o host se conecta ao servidor local, não pelo túnel. O DNS de um endereço novo pode levar ~1 min para resolver (cache negativo do provedor), então o cliente tenta conectar por até 90 s. STUN padrão no servidor quando `HARMONY_STUN_URLS` não está definida. Com conta: plano grátis do Render (dorme após 15 min parado) |
 | Vídeo | H.264 Constrained Baseline; encoders: `vah264enc` → `nvh264enc` → `x264enc tune=zerolatency speed-preset=veryfast`; 2,5–6 Mbps por par, GOP 2 s, sem B-frames |
 | Recepção no app | Só H.264 e Opus, em cadeias fixas (sem `decodebin`); outro formato negociado é descartado. Decoders: `vah264dec` → `nvh264dec` → `avdec_h264`; `latency` do `webrtcbin` em 50–100 ms |
 | Áudio do sistema | Opus 48 kHz estéreo, 128 kbps, `audio-type=generic`, frame 20 ms, FEC ligado, DTX desligado; SDP com `stereo=1;sprop-stereo=1;maxaveragebitrate=128000` |
@@ -61,10 +63,10 @@ Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN 
 | Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1 |
 
 ## Módulo audio-patchbay (núcleo do diferencial)
-1. Criar o nó virtual `telap2p-share` ao iniciar a transmissão.
+1. Criar o nó virtual `harmony-share` ao iniciar a transmissão.
 2. Escutar o registry do PipeWire para nós `Stream/Output/Audio` que aparecem e somem.
 3. Para cada nó que casar com as regras, linkar `output_FL/FR` → `input_FL/FR` do nó virtual (app mono: mesma porta nos dois canais). O link é adicional: o som continua nos alto-falantes.
-4. Pipeline lê `pipewiresrc target-object=telap2p-share`.
+4. Pipeline lê `pipewiresrc target-object=harmony-share`.
 5. Ao parar, remover links e nó.
 6. Religar automaticamente nós que reaparecem (troca de faixa/dispositivo).
 
@@ -72,12 +74,12 @@ Regras (modelo do endpoint `/link` do venmic):
 ```json
 {
   "include": [{ "application.process.binary": "firefox" }],
-  "exclude": [{ "application.process.id": "<pid do TelaP2P>" }],
+  "exclude": [{ "application.process.id": "<pid do Harmony>" }],
   "ignore_devices": true
 }
 ```
 - Só `include`: liga apenas os que casam. Só `exclude`: liga todos menos os excluídos ("todo o sistema").
-- O PID do próprio TelaP2P está sempre no `exclude`. Também fica de fora qualquer stream com a propriedade `telap2p.stream` (áudio da transmissão e vozes tocados pelo TelaP2P), mesmo vindo de outro processo do TelaP2P na mesma máquina.
+- O PID do próprio Harmony está sempre no `exclude`. Também fica de fora qualquer stream com a propriedade `harmony.stream` (áudio da transmissão e vozes tocados pelo Harmony), mesmo vindo de outro processo do Harmony na mesma máquina.
 - `ignore_devices: true` ignora monitores de placas de som.
 - Flatpak: casar também por `application.name` e `pipewire.access.portal.app_id`.
 - Fallback quando o patchbay falha: captura do monitor do sink padrão (`pipewiresrc stream.capture.sink=true`), só modo "todo o sistema", com aviso de vazamento.
@@ -86,10 +88,11 @@ Regras (modelo do endpoint `/link` do venmic):
 ## Chat de voz
 - Malha: cada participante tem uma conexão com cada outro. Com 5 pessoas, cada uma envia 4 fluxos de 32 kbps (~128 kbps de subida).
 - App (host e espectadores), microfone: `pipewiresrc` (source padrão ou escolhido) → `webrtcdsp` → `opusenc` (voz) → faixa de voz em cada `webrtcbin`.
-- App, vozes recebidas: `opusdec` por participante → `volume` (por pessoa) → `audiomixer` → `webrtcechoprobe` → `pipewiresink` com `media.role=Communication` e `telap2p.stream=voice`.
-- Exclusão do stream: regra fixa por PID do TelaP2P no `audio-patchbay`; `telap2p.stream=voice` é a segunda checagem. Voz nunca passa por `telap2p-share`; áudio do sistema nunca passa pela faixa de voz.
+- App, vozes recebidas: `opusdec` por participante → `volume` (por pessoa) → `audiomixer` → `webrtcechoprobe` → `pipewiresink` com `media.role=Communication` e `harmony.stream=voice`.
+- Exclusão do stream: regra fixa por PID do Harmony no `audio-patchbay`; `harmony.stream=voice` é a segunda checagem. Voz nunca passa por `harmony-share`; áudio do sistema nunca passa pela faixa de voz.
 - Entrar sem microfone é permitido (só ouvir).
 - Controles: mudo (atalho global via portal `GlobalShortcuts` quando houver), volume por pessoa, indicador de quem fala calculado localmente pelo nível, estado de mudo enviado pela sinalização (`mute`).
+- Implementação (`crates/media/src/voice.rs`): faixa de voz com payload type 98 (o áudio do sistema usa 97), o que separa as duas na recepção. Quem oferece a conexão pede um pad `sendrecv` (ou um transceiver `recvonly`, sem microfone); quem responde marca o transceiver da linha de voz como `sendrecv` e pede o pad `sink_<mline>`. O microfone é misturado com silêncio, para a faixa ter dados mesmo sem microfone: o `webrtcbin` só negocia depois que todas as faixas têm caps. Os pipelines usam o relógio do sistema, porque o `pipewiresink` viraria o relógio e só anda quando há som. O estado de mudo é reenviado quando alguém entra (o servidor não guarda `mute`).
 
 ## Captura de vídeo
 1. Detectar sessão por `XDG_SESSION_TYPE`.
@@ -117,7 +120,7 @@ Ciclo de vida (decisão de 2026-12-07): a sinalização só é necessária para 
 
 ## Estrutura do repositório
 ```
-telap2p/
+harmony/
 ├── crates/
 │   ├── capture/          # portal ScreenCast (ashpd) + fallback X11
 │   ├── audio-patchbay/   # nó virtual PipeWire, regras include/exclude, links
@@ -131,10 +134,10 @@ telap2p/
 ```
 
 ## Interface (app GTK4)
-- Tela inicial: "Transmitir" e "Entrar numa sala". O app também abre direto pelo link `telap2p://`.
+- Tela inicial: "Transmitir" e "Entrar numa sala". O app também abre direto pelo link `harmony://`.
 - Transmitir: seletor do portal → configuração (qualidade 720p30/1080p30/1080p60; áudio: nenhum / sistema / apps específicos com lista viva via `application.name` e `application.icon_name`) → transmissão ativa (miniatura, medidor de nível de áudio, espectadores com estado da conexão, taxa, volume de voz e indicador de quem fala, mudo do microfone, botão Parar).
 - Assistir: clicar no link (ou colar em "Entrar numa sala") → digitar nome e escolher microfone (ou só ouvir) → janela de vídeo ou tela cheia com volume da transmissão e barra de voz (mudo, volume por pessoa, quem fala).
-- Sem o app: a página `https` do link tenta abrir `telap2p://` e mostra como instalar (Flathub/AppImage).
+- Sem o app: a página `https` do link tenta abrir `harmony://` e mostra como instalar (Flathub/AppImage).
 - Erros visíveis: portal negado, PipeWire ausente (oferece fallback), conexão direta impossível (explica que a rede de um dos lados bloqueia P2P e sugere outra rede ou uma VPN como Tailscale), sala encerrada, microfone negado (entra só ouvindo), app não instalado (a página do convite mostra como instalar).
 
 ## Riscos conhecidos
@@ -147,18 +150,18 @@ telap2p/
 - Espectador precisa instalar o app (não há player web) → convite sempre em https com instruções de instalação; publicar no Flathub. Windows/macOS ficam sem suporte na v1.
 
 ## Roadmap
-1. v0.1 — prova de conceito: pipelines GStreamer em linha de comando (`telap2p-send` e `telap2p-recv` no crate `media`), tela + áudio do sistema de um emissor para um receptor, sinalização mínima.
+1. v0.1 — prova de conceito: pipelines GStreamer em linha de comando (`harmony-send` e `harmony-recv` no crate `media`), tela + áudio do sistema de um emissor para um receptor, sinalização mínima.
 2. v0.1.1 — instaladores nativos para os testes entre duas máquinas, cuidando das dependências do GStreamer:
    - Zorin OS / Ubuntu: `.deb` gerado com `cargo-deb`, com os plugins em `Depends` (`gstreamer1.0-plugins-good`, `-bad`, `-ugly`, `gstreamer1.0-libav`, `gstreamer1.0-pipewire`, `gstreamer1.0-nice`, `gstreamer1.0-gl`, `gstreamer1.0-x`), compilado dentro de um container Ubuntu 24.04 (`packaging/deb/Dockerfile`) para casar glibc e GStreamer. Exige base Ubuntu 24.04+ (Zorin 18+), pois a 22.04 (Zorin 17) traz GStreamer 1.20 < 1.24; nessa base, só o Flatpak da v1.0.
    - Arch Linux: `PKGBUILD` (AUR) com os plugins em `depends` (`gst-plugins-good`, `gst-plugins-bad`, `gst-plugins-ugly`, `gst-libav`, `gst-plugin-pipewire`, `gst-plugin-va`, `libnice`), em `packaging/arch/PKGBUILD`.
-   - Instalam os binários da fase atual (`telap2p-send`, `telap2p-recv`, `telap2p-signaling`; depois o `telap2p` da v0.1.2) e são atualizados a cada versão.
-3. v0.1.2 — janela mínima (decisão de 2026-12-07: antecipa parte da v1.0 para quem não usa terminal; custo: retrabalho na janela quando chegarem o seletor de áudio e a voz). Primeira versão de `apps/desktop` (GTK4 + libadwaita, binário `telap2p`), reusando os crates:
+   - Instalam os binários da fase atual (`harmony-send`, `harmony-recv`, `harmony-signaling`; depois o `harmony` da v0.1.2) e são atualizados a cada versão.
+3. v0.1.2 — janela mínima (decisão de 2026-12-07: antecipa parte da v1.0 para quem não usa terminal; custo: retrabalho na janela quando chegarem o seletor de áudio e a voz). Primeira versão de `apps/desktop` (GTK4 + libadwaita, binário `harmony`), reusando os crates:
    - Transmitir: um botão que sobe a sinalização local e o Cloudflare Quick Tunnel (`cloudflared` instalado à parte; só quem transmite precisa dele), inicia o envio e mostra o link com botão "Copiar" e a lista de espectadores; botão Parar.
    - Assistir: campo para colar o link; vídeo na janela com `gtk4paintablesink`; mensagens de erro da seção Interface.
-   - Sem esquema `telap2p://`, salas múltiplas nem voz: ficam para a v1.0. Os instaladores da v0.1.1 passam a incluir o `telap2p` (`cloudflared` como dependência opcional).
+   - Sem esquema `harmony://`, salas múltiplas nem voz: ficam para a v1.0. Os instaladores da v0.1.1 passam a incluir o `harmony` (`cloudflared` como dependência opcional).
 4. v0.2 — `audio-patchbay` com include/exclude e religação automática; no app, modo de áudio e apps escolhidos podem ser trocados durante a transmissão (a faixa de áudio existe sempre que o patchbay funciona; "Sem áudio" é silêncio, para poder ligar depois sem reconectar).
 5. v0.3 — chat de voz: malha, `webrtcdsp`, saída de voz marcada e excluída do stream, mudo e volume por pessoa.
-6. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `telap2p://`, salas, 4 espectadores, Flatpak e AppImage (o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
+6. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas, 4 espectadores, Flatpak e AppImage (o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
 7. v2 — SFU opcional (LiveKit ou mediasoup) para mais espectadores e voz em grupo maior, simulcast, app/transmissão no Windows (WASAPI loopback).
 
 ## Glossário

@@ -7,17 +7,17 @@
 //! ```
 //!
 //! A rule matches a node when every one of its properties is equal. With no
-//! `include` rules every stream matches ("todo o sistema"). TelaP2P's own
+//! `include` rules every stream matches ("todo o sistema"). Harmony's own
 //! streams are always excluded, whatever the rules say.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Property set by TelaP2P on every stream it plays (transmission audio,
+/// Property set by Harmony on every stream it plays (transmission audio,
 /// voices). Streams carrying it never go back into a transmission, even
-/// from another TelaP2P process on the same machine.
-pub const OWN_STREAM_KEY: &str = "telap2p.stream";
+/// from another Harmony process on the same machine.
+pub const OWN_STREAM_KEY: &str = "harmony.stream";
 
 pub type Rule = BTreeMap<String, String>;
 
@@ -30,7 +30,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// Every app except TelaP2P.
+    /// Every app except Harmony.
     pub fn everything() -> Self {
         Self::default()
     }
@@ -111,13 +111,13 @@ mod tests {
     }
 
     #[test]
-    fn everything_but_telap2p() {
+    fn everything_but_harmony() {
         let rules = Rules::everything();
         assert!(rules.accepts(props(&[("application.process.binary", "firefox")])));
         let own_pid = std::process::id().to_string();
         assert!(!rules.accepts(props(&[("application.process.id", &own_pid)])));
         assert!(!rules.accepts(props(&[
-            ("application.process.binary", "telap2p"),
+            ("application.process.binary", "harmony"),
             (OWN_STREAM_KEY, "transmission"),
         ])));
     }
@@ -134,9 +134,9 @@ mod tests {
         assert!(!rules.accepts(props(&[("application.process.binary", "discord")])));
         assert!(rules.accepts(props(&[("application.process.binary", "mpv")])));
         // Own streams stay out even when explicitly included.
-        let rules = Rules::only(&[AppKey::Binary("telap2p".into())]);
+        let rules = Rules::only(&[AppKey::Binary("harmony".into())]);
         assert!(!rules.accepts(props(&[
-            ("application.process.binary", "telap2p"),
+            ("application.process.binary", "harmony"),
             (OWN_STREAM_KEY, "voice"),
         ])));
     }

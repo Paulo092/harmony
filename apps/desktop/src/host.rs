@@ -2,13 +2,14 @@
 //! tunnel) and the screen capture at the same time, then share.
 
 use anyhow::Context;
-use telap2p_audio_patchbay::{AppKey, Rules};
+use harmony_audio_patchbay::{AppKey, Rules};
 
-use telap2p_capture::{CaptureError, PortalCapture, SessionKind};
-use telap2p_media::encoder::H264Encoder;
-use telap2p_media::sender::{AudioSource, SenderConfig, VideoSource};
-use telap2p_media::session::{HostEnd, HostEvent, HostSession, run_host};
-use telap2p_media::system_audio::SystemAudio;
+use harmony_capture::{CaptureError, PortalCapture, SessionKind};
+use harmony_media::encoder::H264Encoder;
+use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
+use harmony_media::session::{HostEnd, HostEvent, HostSession, VoiceControl, run_host};
+use harmony_media::system_audio::SystemAudio;
+use harmony_media::voice::Microphone;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -20,7 +21,7 @@ pub enum AudioChoice {
     /// Muted: the audio track exists but carries silence, so it can be
     /// turned on mid-transmission.
     None,
-    /// Every app except TelaP2P.
+    /// Every app except Harmony.
     Everything,
     Only(Vec<AppKey>),
 }
@@ -40,6 +41,7 @@ pub struct HostOptions {
     pub audio: AudioChoice,
     /// 720 or 1080.
     pub max_height: u32,
+    pub microphone: Microphone,
 }
 
 pub enum HostUpdate {
@@ -60,22 +62,28 @@ pub struct HostHandle {
     pub stop: oneshot::Sender<()>,
     /// Which apps are heard, changed mid-transmission.
     pub audio: UnboundedSender<AudioChoice>,
+    /// Mute and voice volumes.
+    pub voice: UnboundedSender<VoiceControl>,
 }
 
 /// Starts the session in the background.
 pub fn start(options: HostOptions, ui: UnboundedSender<HostUpdate>) -> HostHandle {
     let (stop_tx, stop_rx) = oneshot::channel();
     let (audio_tx, audio_rx) = unbounded_channel();
+    let (voice_tx, voice_rx) = unbounded_channel();
     runtime().spawn(async move {
-        let result = run(options, &ui, stop_rx, audio_rx).await.map_err(|err| {
-            tracing::error!("host session failed: {err:#}");
-            describe(&err)
-        });
+        let result = run(options, &ui, stop_rx, audio_rx, voice_rx)
+            .await
+            .map_err(|err| {
+                tracing::error!("host session failed: {err:#}");
+                describe(&err)
+            });
         let _ = ui.send(HostUpdate::Finished(result));
     });
     HostHandle {
         stop: stop_tx,
         audio: audio_tx,
+        voice: voice_tx,
     }
 }
 
@@ -84,6 +92,7 @@ async fn run(
     ui: &UnboundedSender<HostUpdate>,
     mut stop: oneshot::Receiver<()>,
     mut audio_changes: UnboundedReceiver<AudioChoice>,
+    voice: UnboundedReceiver<VoiceControl>,
 ) -> anyhow::Result<HostEnd> {
     let _ = ui.send(HostUpdate::Status(
         "Escolha o que transmitir no diálogo do sistema. Enquanto isso, a sala está sendo aberta na internet…",
@@ -143,6 +152,7 @@ async fn run(
             max_height: options.max_height,
             fps: 30,
             bitrate_kbps: 4000,
+            microphone: options.microphone,
         },
     };
 
@@ -162,7 +172,7 @@ async fn run(
         std::future::pending::<()>().await;
     };
     let end = tokio::select! {
-        end = run_host(session, events_tx, async move {
+        end = run_host(session, events_tx, voice, async move {
             let _ = stop.await;
         }) => end.context("transmission failed"),
         // Never completes; here only to satisfy `select!`.

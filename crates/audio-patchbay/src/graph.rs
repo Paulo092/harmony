@@ -78,11 +78,11 @@ pub(crate) struct Graph {
     pub nodes: BTreeMap<u32, Props>,
     pub ports: BTreeMap<u32, Port>,
     /// Playback streams whose full properties have not arrived yet. The
-    /// registry only announces a few keys; the ones that keep TelaP2P out
-    /// (`application.process.id`, `telap2p.stream`) come with the node
+    /// registry only announces a few keys; the ones that keep Harmony out
+    /// (`application.process.id`, `harmony.stream`) come with the node
     /// info, so these are not linked or listed until then.
     pub pending: BTreeSet<u32>,
-    /// The virtual `telap2p-share` node, once PipeWire has announced it.
+    /// The virtual `harmony-share` node, once PipeWire has announced it.
     pub share_node: Option<u32>,
 }
 
@@ -153,7 +153,7 @@ impl Graph {
         links
     }
 
-    /// Apps with a playback stream right now (TelaP2P itself excluded),
+    /// Apps with a playback stream right now (Harmony itself excluded),
     /// sorted by name.
     pub(crate) fn apps(&self) -> Vec<AudioApp> {
         let mut apps: BTreeMap<AppKey, AudioApp> = BTreeMap::new();
@@ -235,12 +235,12 @@ mod tests {
             Props::from_pairs([("media.class", "Audio/Sink"), ("node.name", "alsa_output")]),
         );
         g.ports.insert(31, port(30, Direction::Out, "FL"));
-        // TelaP2P's own playback from another process.
+        // Harmony's own playback from another process.
         g.nodes.insert(
             40,
             Props::from_pairs([
                 ("media.class", PLAYBACK_STREAM),
-                ("application.process.binary", "telap2p"),
+                ("application.process.binary", "harmony"),
                 (OWN_STREAM_KEY, "transmission"),
             ]),
         );
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_apps_without_telap2p() {
+    fn lists_apps_without_harmony() {
         let names: Vec<_> = graph().apps().into_iter().map(|a| a.name).collect();
         assert_eq!(names, vec!["Firefox", "game"]);
     }

@@ -1,11 +1,12 @@
-//! TelaP2P desktop app (v0.1.2, minimal window): share the screen or watch.
+//! Harmony desktop app (v0.1.2, minimal window): share the screen or watch.
 //!
-//! `telap2p [invite link]` opens the window; with a link it goes straight to
+//! `harmony [invite link]` opens the window; with a link it goes straight to
 //! "Entrar numa sala" with the link filled in.
 
 mod host;
 mod relay;
 mod viewer;
+mod voice_panel;
 mod window;
 
 use std::sync::OnceLock;
@@ -15,7 +16,7 @@ use anyhow::Context;
 use gtk::{gio, glib};
 use tracing_subscriber::EnvFilter;
 
-const APP_ID: &str = "io.github.telap2p.TelaP2P";
+const APP_ID: &str = "io.github.harmony.Harmony";
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -33,7 +34,7 @@ fn main() -> anyhow::Result<glib::ExitCode> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    telap2p_media::init()?;
+    harmony_media::init()?;
     gstgtk4::plugin_register_static().context("cannot register gtk4paintablesink")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

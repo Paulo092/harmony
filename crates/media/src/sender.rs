@@ -3,26 +3,28 @@
 //!
 //! ```text
 //! video src → videorate → videoscale → videoconvert → caps → tee ─┬→ viewer bin
-//! audio src → audioconvert → audioresample → caps ──────→ tee ─┘
-//! viewer bin: queue → h264 enc → rtph264pay ─┐
-//!             queue → opusenc → rtpopuspay ──┴→ webrtcbin (sendonly)
+//! audio src → audioconvert → audioresample → caps ──────→ tee ─┤
+//! microphone (crate::voice) ───────────────────────────→ tee ─┘
+//! viewer bin: queue → h264 enc → rtph264pay ─┐ (sendonly)
+//!             queue → opusenc → rtpopuspay ──┤ (sendonly)
+//!             queue → rtpopuspay (voice) ────┴→ webrtcbin (voice: sendrecv)
 //! ```
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection, WebRTCSDPType};
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
-use telap2p_protocol::client::SignalingSender;
-use telap2p_protocol::{IceServer, PeerId, ServerMessage};
+use harmony_protocol::client::SignalingSender;
+use harmony_protocol::{IceServer, PeerId, ServerMessage};
 
 use crate::encoder::H264Encoder;
 use crate::ice::WebrtcIce;
-use crate::util::{capsfilter, make, make_with};
+use crate::util::{capsfilter, discard, make, make_with, remove_bin};
+use crate::voice::{Microphone, Voice, is_voice};
 use crate::{MediaError, PeerEvents, peer};
 
 const VIDEO_PT: u32 = 96;
@@ -30,7 +32,7 @@ const AUDIO_PT: u32 = 97;
 
 #[derive(Debug, Clone, Copy)]
 pub enum VideoSource {
-    /// ScreenCast portal stream (`telap2p_capture::PortalCapture`).
+    /// ScreenCast portal stream (`harmony_capture::PortalCapture`).
     Portal { fd: RawFd, node_id: u32 },
     /// X11 without portal (`ximagesrc`).
     X11,
@@ -42,11 +44,11 @@ pub enum VideoSource {
 pub enum AudioSource {
     None,
     /// A PipeWire source by name: the `audio-patchbay` virtual node
-    /// (`telap2p-share`). See [`crate::system_audio`].
+    /// (`harmony-share`). See [`crate::system_audio`].
     Node {
         target: String,
     },
-    /// Monitor of the default sink: everything on the speakers, TelaP2P's
+    /// Monitor of the default sink: everything on the speakers, Harmony's
     /// own playback included. Fallback when the patchbay is unavailable.
     SinkMonitor,
     /// Sine tone, for development.
@@ -63,6 +65,8 @@ pub struct SenderConfig {
     pub fps: u32,
     /// Video bitrate per viewer.
     pub bitrate_kbps: u32,
+    /// Voice chat with the viewers.
+    pub microphone: Microphone,
 }
 
 struct Viewer {
@@ -76,6 +80,7 @@ pub struct Sender {
     video_tee: gst::Element,
     audio_tee: Option<gst::Element>,
     config: SenderConfig,
+    voice: Arc<Voice>,
     ice: WebrtcIce,
     signaling: SignalingSender,
     events: PeerEvents,
@@ -88,14 +93,16 @@ impl Sender {
         signaling: SignalingSender,
         events: PeerEvents,
     ) -> Result<Self, MediaError> {
-        let pipeline = gst::Pipeline::with_name("telap2p-send");
+        let pipeline = gst::Pipeline::with_name("harmony-send");
         let video_tee = build_video(&pipeline, &config)?;
         let audio_tee = build_audio(&pipeline, &config.audio)?;
+        let voice = Arc::new(Voice::new(&pipeline, &config.microphone)?);
         Ok(Self {
             pipeline,
             video_tee,
             audio_tee,
             config,
+            voice,
             ice: WebrtcIce::default(),
             signaling,
             events,
@@ -123,6 +130,19 @@ impl Sender {
 
     pub fn viewer_count(&self) -> usize {
         self.viewers.len()
+    }
+
+    pub fn has_microphone(&self) -> bool {
+        self.voice.has_microphone()
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.voice.set_muted(muted);
+    }
+
+    /// A viewer's voice volume, 0.0–2.0.
+    pub fn set_volume(&self, peer: PeerId, volume: f64) {
+        self.voice.set_volume(peer, volume);
     }
 
     /// Reacts to room events and to the viewers' answers and candidates.
@@ -208,6 +228,29 @@ impl Sender {
             add_branch(&bin, &webrtc, &audio, "audio")?;
         }
 
+        let voice_input = self.voice.offer_track(&bin, &webrtc)?;
+        // The viewer's voice; nothing else is expected from a viewer.
+        let voice = self.voice.clone();
+        let weak_bin = bin.downgrade();
+        webrtc.connect_pad_added(move |_, pad| {
+            if pad.direction() != gst::PadDirection::Src {
+                return;
+            }
+            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+            let result = if is_voice(&caps) {
+                voice.play(peer_id, pad)
+            } else {
+                tracing::warn!(%caps, "discarding unexpected stream from a viewer");
+                match weak_bin.upgrade() {
+                    Some(bin) => discard(&bin, pad),
+                    None => Ok(()),
+                }
+            };
+            if let Err(err) = result {
+                tracing::error!(peer = %peer_id, "cannot play incoming stream: {err}");
+            }
+        });
+
         peer::connect_ice(
             &webrtc,
             peer_id,
@@ -236,6 +279,9 @@ impl Sender {
             tee_pad.link(&ghost)?;
             tee_pads.push(tee_pad);
         }
+        if let Some(input) = voice_input {
+            tee_pads.extend(self.voice.feed(&input)?);
+        }
 
         self.viewers.insert(
             peer_id,
@@ -254,30 +300,8 @@ impl Sender {
         let Some(viewer) = self.viewers.remove(&peer_id) else {
             return;
         };
-        // Unlink each tee pad once it is idle, then shut the bin down off the
-        // streaming thread.
-        let remaining = Arc::new(AtomicUsize::new(viewer.tee_pads.len()));
-        for tee_pad in viewer.tee_pads {
-            let bin = viewer.bin.clone();
-            let remaining = remaining.clone();
-            tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
-                if let Some(peer) = pad.peer() {
-                    let _ = pad.unlink(&peer);
-                }
-                if let Some(tee) = pad.parent_element() {
-                    tee.release_request_pad(pad);
-                }
-                if remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    bin.call_async(|bin| {
-                        let _ = bin.set_state(gst::State::Null);
-                        if let Some(parent) = bin.parent().and_downcast::<gst::Bin>() {
-                            let _ = parent.remove(bin);
-                        }
-                    });
-                }
-                gst::PadProbeReturn::Remove
-            });
-        }
+        self.voice.stop(peer_id);
+        remove_bin(viewer.bin, viewer.tee_pads);
     }
 }
 
@@ -343,7 +367,7 @@ fn build_audio(
             "pipewiresrc",
             &[
                 ("target-object", target.as_str()),
-                ("stream-properties", "props,media.name=telap2p-system-audio"),
+                ("stream-properties", "props,media.name=harmony-system-audio"),
                 ("do-timestamp", "true"),
             ],
         )?,
@@ -352,7 +376,7 @@ fn build_audio(
             &[
                 (
                     "stream-properties",
-                    "props,stream.capture.sink=true,media.name=telap2p-system-audio",
+                    "props,stream.capture.sink=true,media.name=harmony-system-audio",
                 ),
                 ("do-timestamp", "true"),
             ],

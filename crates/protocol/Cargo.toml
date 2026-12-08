@@ -1,6 +1,6 @@
 [package]
-name = "telap2p-protocol"
-description = "Signaling message types shared by the TelaP2P app and server"
+name = "harmony-protocol"
+description = "Signaling message types shared by the Harmony app and server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

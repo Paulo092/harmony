@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use telap2p_protocol::{
+use harmony_protocol::{
     ClientMessage, ErrorCode, IceServer, MAX_NAME_CHARS, MAX_VIEWERS, PeerId, PeerInfo, Role,
     RoomId, ServerMessage,
 };

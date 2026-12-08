@@ -1,7 +1,7 @@
-//! System audio for a transmission without leaking TelaP2P's own sound (the
-//! venmic approach): a virtual PipeWire source, `telap2p-share`, into which
+//! System audio for a transmission without leaking Harmony's own sound (the
+//! venmic approach): a virtual PipeWire source, `harmony-share`, into which
 //! the chosen apps' playback streams are linked. The send pipeline reads it
-//! with `pipewiresrc target-object=telap2p-share`.
+//! with `pipewiresrc target-object=harmony-share`.
 //!
 //! Links are extra: the apps keep playing on the speakers. Streams that
 //! appear later (next track, new tab, device switch) are linked as soon as
@@ -28,7 +28,7 @@ use crate::graph::{Graph, LinkSpec, PLAYBACK_STREAM, Port, Props};
 pub use crate::rules::{AppKey, OWN_STREAM_KEY, Rule, Rules};
 
 /// Name of the virtual source (`pipewiresrc target-object=…`).
-pub const NODE_NAME: &str = "telap2p-share";
+pub const NODE_NAME: &str = "harmony-share";
 
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -56,7 +56,7 @@ pub struct Patchbay {
 }
 
 impl Patchbay {
-    /// Creates `telap2p-share` and links the streams `rules` accept. Returns
+    /// Creates `harmony-share` and links the streams `rules` accept. Returns
     /// once the node is ready for `pipewiresrc`.
     pub fn share(rules: Rules) -> Result<Self, PatchbayError> {
         Self::spawn(Some(rules), None)
@@ -79,7 +79,7 @@ impl Patchbay {
         let (commands, commands_rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("telap2p-patchbay".into())
+            .name("harmony-patchbay".into())
             .spawn(move || {
                 if let Err(err) = run(share, on_apps, commands_rx, ready_tx.clone()) {
                     tracing::error!("patchbay: {err}");
@@ -231,7 +231,7 @@ fn run(
             &properties! {
                 "factory.name" => "support.null-audio-sink",
                 "node.name" => NODE_NAME,
-                "node.description" => "TelaP2P: áudio da transmissão",
+                "node.description" => "Harmony: áudio da transmissão",
                 "media.class" => "Audio/Source/Virtual",
                 "audio.position" => "FL,FR",
                 "audio.rate" => "48000",

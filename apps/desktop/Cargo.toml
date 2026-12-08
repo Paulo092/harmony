@@ -1,20 +1,20 @@
 [package]
-name = "telap2p-desktop"
-description = "TelaP2P desktop app (GTK4 + libadwaita): share or watch a screen"
+name = "harmony-desktop"
+description = "Harmony desktop app (GTK4 + libadwaita): share or watch a screen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [[bin]]
-name = "telap2p"
+name = "harmony"
 path = "src/main.rs"
 
 [dependencies]
-telap2p-audio-patchbay.workspace = true
-telap2p-capture.workspace = true
-telap2p-media.workspace = true
-telap2p-protocol.workspace = true
+harmony-audio-patchbay.workspace = true
+harmony-capture.workspace = true
+harmony-media.workspace = true
+harmony-protocol.workspace = true
 
 adw.workspace = true
 anyhow.workspace = true

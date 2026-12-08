@@ -1,9 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=TelaP2P
+Name=Harmony
 GenericName=Transmissão de tela
 Comment=Transmita sua tela com áudio, direto entre os computadores
-Exec=telap2p %u
+Exec=harmony %u
+MimeType=x-scheme-handler/harmony;
 Icon=video-display
 Terminal=false
 Categories=AudioVideo;Video;
