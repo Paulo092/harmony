@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TelaP2P
+GenericName=Transmissão de tela
+Comment=Transmita sua tela com áudio, direto entre os computadores
+Exec=telap2p %u
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=screen;share;stream;tela;transmitir;p2p;
+StartupNotify=true

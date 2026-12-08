@@ -1,0 +1,366 @@
+//! Room bookkeeping, independent of the WebSocket transport.
+
+use std::collections::{BTreeMap, HashMap};
+
+use telap2p_protocol::{
+    ClientMessage, ErrorCode, IceServer, MAX_NAME_CHARS, MAX_VIEWERS, PeerId, PeerInfo, Role,
+    RoomId, ServerMessage,
+};
+use tokio::sync::mpsc;
+
+/// Queue of messages to be written to one connection.
+pub type Outbox = mpsc::UnboundedSender<ServerMessage>;
+
+#[derive(Default)]
+pub struct Rooms {
+    rooms: HashMap<RoomId, Room>,
+    next_peer: u64,
+}
+
+struct Room {
+    peers: BTreeMap<PeerId, Peer>,
+}
+
+struct Peer {
+    name: String,
+    role: Role,
+    outbox: Outbox,
+}
+
+impl Room {
+    fn send(&self, to: PeerId, msg: ServerMessage) -> Result<(), ErrorCode> {
+        let peer = self.peers.get(&to).ok_or(ErrorCode::UnknownPeer)?;
+        // A closed outbox means the peer is disconnecting; its leave() follows.
+        let _ = peer.outbox.send(msg);
+        Ok(())
+    }
+
+    fn broadcast(&self, except: PeerId, msg: &ServerMessage) {
+        for (id, peer) in &self.peers {
+            if *id != except {
+                let _ = peer.outbox.send(msg.clone());
+            }
+        }
+    }
+}
+
+impl Rooms {
+    /// Adds a peer, sends it `joined` and tells everyone else `peer-joined`.
+    /// A host creates the room; viewers can only join an existing one.
+    pub fn join(
+        &mut self,
+        room_id: RoomId,
+        role: Role,
+        name: &str,
+        ice_servers: Vec<IceServer>,
+        outbox: Outbox,
+    ) -> Result<PeerId, ErrorCode> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+            return Err(ErrorCode::InvalidName);
+        }
+        match (role, self.rooms.get(&room_id)) {
+            (Role::Host, Some(_)) => return Err(ErrorCode::RoomExists),
+            (Role::Viewer, None) => return Err(ErrorCode::RoomNotFound),
+            (Role::Viewer, Some(room))
+                if room
+                    .peers
+                    .values()
+                    .filter(|p| p.role == Role::Viewer)
+                    .count()
+                    >= MAX_VIEWERS =>
+            {
+                return Err(ErrorCode::RoomFull);
+            }
+            _ => {}
+        }
+
+        self.next_peer += 1;
+        let peer_id = PeerId(self.next_peer);
+        let room = self.rooms.entry(room_id).or_insert_with(|| Room {
+            peers: BTreeMap::new(),
+        });
+        let peers = room
+            .peers
+            .iter()
+            .map(|(id, p)| PeerInfo {
+                peer_id: *id,
+                name: p.name.clone(),
+                role: p.role,
+            })
+            .collect();
+        let _ = outbox.send(ServerMessage::Joined {
+            peer_id,
+            ice_servers,
+            peers,
+        });
+        room.broadcast(
+            peer_id,
+            &ServerMessage::PeerJoined {
+                peer_id,
+                name: name.to_owned(),
+            },
+        );
+        room.peers.insert(
+            peer_id,
+            Peer {
+                name: name.to_owned(),
+                role,
+                outbox,
+            },
+        );
+        Ok(peer_id)
+    }
+
+    /// Removes a peer. When the host leaves, the room is closed for everyone.
+    pub fn leave(&mut self, room_id: &RoomId, peer_id: PeerId) {
+        let Some(room) = self.rooms.get_mut(room_id) else {
+            return;
+        };
+        let Some(peer) = room.peers.remove(&peer_id) else {
+            return;
+        };
+        if peer.role == Role::Host {
+            if let Some(room) = self.rooms.remove(room_id) {
+                room.broadcast(
+                    peer_id,
+                    &ServerMessage::RoomClosed {
+                        reason: "host-left".into(),
+                    },
+                );
+            }
+        } else {
+            room.broadcast(
+                peer_id,
+                &ServerMessage::PeerLeft {
+                    peer_id,
+                    name: peer.name,
+                },
+            );
+        }
+    }
+
+    /// Forwards a peer-to-peer message, replacing `to` with `from`.
+    pub fn relay(
+        &self,
+        room_id: &RoomId,
+        from: PeerId,
+        msg: ClientMessage,
+    ) -> Result<(), ErrorCode> {
+        let room = self.rooms.get(room_id).ok_or(ErrorCode::RoomNotFound)?;
+        match msg {
+            ClientMessage::Join { .. } => Err(ErrorCode::AlreadyJoined),
+            ClientMessage::Offer { to, sdp } => room.send(to, ServerMessage::Offer { from, sdp }),
+            ClientMessage::Answer { to, sdp } => room.send(to, ServerMessage::Answer { from, sdp }),
+            ClientMessage::Candidate {
+                to,
+                candidate,
+                sdp_mid,
+                sdp_m_line_index,
+            } => room.send(
+                to,
+                ServerMessage::Candidate {
+                    from,
+                    candidate,
+                    sdp_mid,
+                    sdp_m_line_index,
+                },
+            ),
+            ClientMessage::Mute { muted } => {
+                room.broadcast(from, &ServerMessage::Mute { from, muted });
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+
+    fn room() -> RoomId {
+        "0123456789abcdef0123456789abcdef".parse().unwrap()
+    }
+
+    fn join(
+        rooms: &mut Rooms,
+        role: Role,
+        name: &str,
+    ) -> (Result<PeerId, ErrorCode>, UnboundedReceiver<ServerMessage>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (rooms.join(room(), role, name, Vec::new(), tx), rx)
+    }
+
+    fn drain(rx: &mut UnboundedReceiver<ServerMessage>) -> Vec<ServerMessage> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn viewer_cannot_create_room() {
+        let mut rooms = Rooms::default();
+        assert_eq!(
+            join(&mut rooms, Role::Viewer, "Ana").0,
+            Err(ErrorCode::RoomNotFound)
+        );
+    }
+
+    #[test]
+    fn second_host_is_rejected() {
+        let mut rooms = Rooms::default();
+        join(&mut rooms, Role::Host, "Host").0.unwrap();
+        assert_eq!(
+            join(&mut rooms, Role::Host, "Other").0,
+            Err(ErrorCode::RoomExists)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_names() {
+        let mut rooms = Rooms::default();
+        assert_eq!(
+            join(&mut rooms, Role::Host, "  ").0,
+            Err(ErrorCode::InvalidName)
+        );
+        let long = "x".repeat(MAX_NAME_CHARS + 1);
+        assert_eq!(
+            join(&mut rooms, Role::Host, &long).0,
+            Err(ErrorCode::InvalidName)
+        );
+    }
+
+    #[test]
+    fn join_announces_peers() {
+        let mut rooms = Rooms::default();
+        let (host, mut host_rx) = join(&mut rooms, Role::Host, "Host");
+        let host = host.unwrap();
+        let (ana, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let ana = ana.unwrap();
+
+        assert_eq!(
+            drain(&mut ana_rx),
+            vec![ServerMessage::Joined {
+                peer_id: ana,
+                ice_servers: Vec::new(),
+                peers: vec![PeerInfo {
+                    peer_id: host,
+                    name: "Host".into(),
+                    role: Role::Host
+                }],
+            }]
+        );
+        assert_eq!(
+            drain(&mut host_rx).last(),
+            Some(&ServerMessage::PeerJoined {
+                peer_id: ana,
+                name: "Ana".into()
+            })
+        );
+    }
+
+    #[test]
+    fn room_limits_viewers() {
+        let mut rooms = Rooms::default();
+        let _host = join(&mut rooms, Role::Host, "Host");
+        let viewers: Vec<_> = (0..MAX_VIEWERS)
+            .map(|i| join(&mut rooms, Role::Viewer, &format!("v{i}")))
+            .collect();
+        assert!(viewers.iter().all(|(r, _)| r.is_ok()));
+        assert_eq!(
+            join(&mut rooms, Role::Viewer, "late").0,
+            Err(ErrorCode::RoomFull)
+        );
+    }
+
+    #[test]
+    fn relays_with_sender_id() {
+        let mut rooms = Rooms::default();
+        let (host, mut host_rx) = join(&mut rooms, Role::Host, "Host");
+        let host = host.unwrap();
+        let (ana, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let ana = ana.unwrap();
+        drain(&mut host_rx);
+        drain(&mut ana_rx);
+
+        rooms
+            .relay(
+                &room(),
+                host,
+                ClientMessage::Offer {
+                    to: ana,
+                    sdp: "v=0".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            drain(&mut ana_rx),
+            vec![ServerMessage::Offer {
+                from: host,
+                sdp: "v=0".into()
+            }]
+        );
+
+        rooms
+            .relay(&room(), ana, ClientMessage::Mute { muted: true })
+            .unwrap();
+        assert_eq!(
+            drain(&mut host_rx),
+            vec![ServerMessage::Mute {
+                from: ana,
+                muted: true
+            }]
+        );
+        assert!(drain(&mut ana_rx).is_empty());
+
+        assert_eq!(
+            rooms.relay(
+                &room(),
+                ana,
+                ClientMessage::Answer {
+                    to: PeerId(999),
+                    sdp: String::new()
+                }
+            ),
+            Err(ErrorCode::UnknownPeer)
+        );
+    }
+
+    #[test]
+    fn viewer_leaving_notifies_others() {
+        let mut rooms = Rooms::default();
+        let (_, mut host_rx) = join(&mut rooms, Role::Host, "Host");
+        let (ana, _ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let ana = ana.unwrap();
+        drain(&mut host_rx);
+
+        rooms.leave(&room(), ana);
+        assert_eq!(
+            drain(&mut host_rx),
+            vec![ServerMessage::PeerLeft {
+                peer_id: ana,
+                name: "Ana".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn host_leaving_closes_room() {
+        let mut rooms = Rooms::default();
+        let (host, _host_rx) = join(&mut rooms, Role::Host, "Host");
+        let (_, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        drain(&mut ana_rx);
+
+        rooms.leave(&room(), host.unwrap());
+        assert_eq!(
+            drain(&mut ana_rx),
+            vec![ServerMessage::RoomClosed {
+                reason: "host-left".into()
+            }]
+        );
+        assert_eq!(
+            join(&mut rooms, Role::Viewer, "Bia").0,
+            Err(ErrorCode::RoomNotFound)
+        );
+    }
+}

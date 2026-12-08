@@ -1,0 +1,60 @@
+//! GStreamer pipelines for TelaP2P: the host's send pipeline (one `webrtcbin`
+//! per viewer) and the viewer's receive pipeline.
+
+pub mod encoder;
+pub mod ice;
+mod peer;
+pub mod receiver;
+pub mod sender;
+pub mod session;
+pub mod system_audio;
+mod util;
+
+pub use gstreamer as gst;
+use telap2p_protocol::PeerId;
+
+/// State of the direct connection to a peer, as ICE reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerLink {
+    Connected,
+    /// Temporarily unreachable; ICE may still recover.
+    Disconnected,
+    /// Gone for good.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerEvent {
+    pub peer: PeerId,
+    pub link: PeerLink,
+}
+
+/// Where pipelines report [`PeerEvent`]s. The binaries use them to keep
+/// running after the signaling server goes away: media is direct, so the
+/// session only ends when the peer connection itself ends.
+pub type PeerEvents = tokio::sync::mpsc::UnboundedSender<PeerEvent>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MediaError {
+    #[error("GStreamer could not be initialised: {0}")]
+    Init(#[from] gst::glib::Error),
+    #[error("missing GStreamer element `{0}` (install the plugin that provides it)")]
+    MissingElement(String),
+    #[error("no H.264 encoder found (tried vah264enc, nvh264enc, x264enc)")]
+    NoH264Encoder,
+    #[error("no H.264 decoder found (tried vah264dec, nvh264dec, avdec_h264)")]
+    NoH264Decoder,
+    #[error("GStreamer: {0}")]
+    Gst(#[from] gst::glib::BoolError),
+    #[error("pipeline state change failed: {0}")]
+    State(#[from] gst::StateChangeError),
+    #[error("could not link pads: {0}")]
+    Link(#[from] gst::PadLinkError),
+    #[error("invalid SDP from peer")]
+    InvalidSdp,
+}
+
+pub fn init() -> Result<(), MediaError> {
+    gst::init()?;
+    Ok(())
+}

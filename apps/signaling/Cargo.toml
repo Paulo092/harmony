@@ -1,0 +1,23 @@
+[package]
+name = "telap2p-signaling"
+description = "TelaP2P signaling server (WebSocket) and invite page"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+telap2p-protocol.workspace = true
+
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+hmac.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "telap2p-desktop"
+description = "TelaP2P desktop app (GTK4 + libadwaita): share or watch a screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "telap2p"
+path = "src/main.rs"
+
+[dependencies]
+telap2p-audio-patchbay.workspace = true
+telap2p-capture.workspace = true
+telap2p-media.workspace = true
+telap2p-protocol.workspace = true
+
+adw.workspace = true
+anyhow.workspace = true
+gst-plugin-gtk4.workspace = true
+gtk.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

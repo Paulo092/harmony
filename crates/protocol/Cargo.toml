@@ -1,0 +1,29 @@
+[package]
+name = "telap2p-protocol"
+description = "Signaling message types shared by the TelaP2P app and server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Async WebSocket client for the signaling server.
+client = ["dep:futures-util", "dep:rustls", "dep:serde_json", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing"]
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+futures-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

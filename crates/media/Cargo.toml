@@ -1,0 +1,52 @@
+[package]
+name = "telap2p-media"
+description = "GStreamer send/receive pipelines for TelaP2P"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+telap2p-audio-patchbay.workspace = true
+telap2p-capture.workspace = true
+telap2p-protocol = { workspace = true, features = ["client"] }
+
+anyhow.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+gstreamer.workspace = true
+gstreamer-sdp.workspace = true
+gstreamer-webrtc.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
+
+# Native .deb for Ubuntu 24.04+ / Zorin 18+ (v0.1.1). Build it inside Ubuntu
+# 24.04 so glibc and GStreamer match: see packaging/deb/Dockerfile.
+[package.metadata.deb]
+name = "telap2p"
+maintainer = "TelaP2P <noreply@telap2p.invalid>"
+copyright = "TelaP2P contributors"
+extended-description = """\
+P2P screen sharing for Linux with system audio. The telap2p app shares the \
+screen or opens an invite link; telap2p-send and telap2p-recv do the same \
+from a terminal; telap2p-signaling is the signaling server the app starts \
+locally. Sharing over the internet uses cloudflared (Cloudflare Quick \
+Tunnel, no account)."""
+section = "video"
+priority = "optional"
+depends = "$auto, libgstreamer1.0-0 (>= 1.24), gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-pipewire, gstreamer1.0-nice, gstreamer1.0-gl, gstreamer1.0-x"
+recommends = "xdg-desktop-portal, pipewire"
+# Not in the Ubuntu archive: https://pkg.cloudflare.com/
+suggests = "cloudflared"
+assets = [
+    ["target/release/telap2p", "usr/bin/", "755"],
+    ["target/release/telap2p-send", "usr/bin/", "755"],
+    ["target/release/telap2p-recv", "usr/bin/", "755"],
+    ["target/release/telap2p-signaling", "usr/bin/", "755"],
+    ["../../apps/desktop/data/io.github.telap2p.TelaP2P.desktop", "usr/share/applications/", "644"],
+]

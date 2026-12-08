@@ -1,0 +1,46 @@
+# TelaP2P v0.1.1 native package for Arch Linux.
+# Builds from this repository checkout (no published source yet):
+#   cd packaging/arch && makepkg -si
+# When the repository is published, switch to a git/tarball source for AUR.
+
+pkgname=telap2p
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='P2P screen sharing for Linux with system audio'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=(
+  glibc gcc-libs gtk4 libadwaita libpipewire
+  gstreamer gst-plugins-base gst-plugins-base-libs gst-plugins-good
+  gst-plugins-bad gst-plugins-bad-libs gst-plugins-ugly gst-libav
+  gst-plugin-pipewire gst-plugin-va libnice
+)
+optdepends=(
+  'xdg-desktop-portal: screen capture on Wayland'
+  'cloudflared: share over the internet without an account'
+)
+makedepends=('cargo' 'clang')
+options=('!lto')
+
+_root="$(realpath "$startdir/../..")"
+
+build() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked -p telap2p-media -p telap2p-signaling -p telap2p-desktop
+}
+
+check() {
+  cd "$_root"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --release --locked -p telap2p-protocol -p telap2p-audio-patchbay -p telap2p-desktop
+}
+
+package() {
+  local bin
+  for bin in telap2p telap2p-send telap2p-recv telap2p-signaling; do
+    install -Dm755 "$srcdir/target/release/$bin" "$pkgdir/usr/bin/$bin"
+  done
+  install -Dm644 "$_root/apps/desktop/data/io.github.telap2p.TelaP2P.desktop" \
+    -t "$pkgdir/usr/share/applications/"
+}

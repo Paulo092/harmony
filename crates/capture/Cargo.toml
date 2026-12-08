@@ -1,0 +1,15 @@
+[package]
+name = "telap2p-capture"
+description = "Screen capture for TelaP2P: ScreenCast portal and X11 fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ashpd.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

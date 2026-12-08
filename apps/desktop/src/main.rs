@@ -1,0 +1,53 @@
+//! TelaP2P desktop app (v0.1.2, minimal window): share the screen or watch.
+//!
+//! `telap2p [invite link]` opens the window; with a link it goes straight to
+//! "Entrar numa sala" with the link filled in.
+
+mod host;
+mod relay;
+mod viewer;
+mod window;
+
+use std::sync::OnceLock;
+
+use adw::prelude::*;
+use anyhow::Context;
+use gtk::{gio, glib};
+use tracing_subscriber::EnvFilter;
+
+const APP_ID: &str = "io.github.telap2p.TelaP2P";
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// Tokio runtime for signaling, the portal and the helper processes; GTK
+/// keeps the main thread. Set in `main` before any window exists.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME
+        .get()
+        .unwrap_or_else(|| unreachable!("the runtime is created at startup"))
+}
+
+fn main() -> anyhow::Result<glib::ExitCode> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    telap2p_media::init()?;
+    gstgtk4::plugin_register_static().context("cannot register gtk4paintablesink")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the tokio runtime")?;
+    let _ = RUNTIME.set(runtime);
+
+    let link = std::env::args().nth(1);
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        // Several windows may run at once (e.g. host and viewer on one machine).
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_activate(move |app| window::build(app, link.clone()));
+    // The link was read above; GApplication must not parse it as a file.
+    Ok(app.run_with_args(&[] as &[&str]))
+}
