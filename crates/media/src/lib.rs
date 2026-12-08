@@ -1,10 +1,12 @@
-//! GStreamer pipelines for Harmony: the host's send pipeline (one `webrtcbin`
-//! per viewer), the viewer's receive pipeline, and the voice chat both share.
+//! GStreamer pipelines for Harmony: the room's mesh (voice + chat with
+//! everyone, [`mesh`]), sharing the screen ([`sender`], one `webrtcbin` per
+//! watcher) and watching someone's transmission ([`receiver`]).
 
 pub mod chat;
 pub mod check;
 pub mod encoder;
 pub mod ice;
+pub mod mesh;
 mod peer;
 pub mod receiver;
 pub mod sender;
@@ -14,7 +16,7 @@ mod util;
 pub mod voice;
 
 pub use gstreamer as gst;
-use harmony_protocol::PeerId;
+use harmony_protocol::{PeerId, Stream};
 
 /// State of the direct connection to a peer, as ICE reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub enum PeerLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerEvent {
     pub peer: PeerId,
+    /// Which connection with `peer`: the mesh (`None`) or a transmission
+    /// (see [`harmony_protocol::Stream`]).
+    pub stream: Stream,
     pub link: PeerLink,
 }
 
@@ -59,5 +64,6 @@ pub enum MediaError {
 
 pub fn init() -> Result<(), MediaError> {
     gst::init()?;
+    receiver::preload_decoder();
     Ok(())
 }

@@ -1,10 +1,10 @@
 # Harmony
 
-Transmissão de tela para Linux, **com o áudio do sistema**, direto entre os computadores (P2P), sem conta e sem servidor de mídia.
+Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tela **com o áudio do sistema**, direto entre os computadores (P2P), sem conta e sem servidor de mídia.
 
-Quem transmite e quem assiste usam o mesmo app. A tela e o som vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
+Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.4.0, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz e por texto com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.5.0, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -22,19 +22,21 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
   - todo o computador, menos o Harmony;
   - só os apps escolhidos numa lista.
 - Apps que começam a tocar no meio da transmissão entram sozinhos.
-- Sala aberta na internet sem conta: o app sobe um servidor de sinalização local e o expõe com um [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). Basta mandar o link para quem vai assistir.
+- Sala aberta na internet sem conta: quem cria a sala sobe um servidor de sinalização local, exposto com um [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). Basta mandar o link para quem vai participar.
+- Qualquer pessoa na sala transmite; várias transmissões ao mesmo tempo. Assistir é opcional: cada um escolhe a quais assistir (uma em destaque, as outras em miniatura, cada uma com seu volume), e só então gasta rede e CPU.
 - Vídeo em H.264, por hardware quando disponível (VA-API, NVENC), senão x264. Áudio em Opus estéreo, 128 kbps.
-- Chat de voz entre todos (quem transmite e quem assiste): cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
+- Chat de voz entre todos: cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
 - Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado.
 - Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão, a voz e o chat continuam.
-- Reconexão automática: se a conexão de quem assiste cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem transmite continuar no ar.
+- Reconexão automática: se a conexão de quem entrou pelo convite cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem abriu a sala continuar nela; a própria transmissão e as que a pessoa assistia voltam sozinhas.
 
 ## Limitações
 
 - **Sem TURN:** a conexão é sempre direta. Se a rede dos dois lados bloquear P2P (NAT simétrico, algumas operadoras com CGNAT, redes corporativas), a conexão não fecha. Nesse caso, use outra rede ou uma VPN P2P como o [Tailscale](https://tailscale.com/).
 - Só Linux, nos dois lados. Não há player no navegador.
 - **Use fone de ouvido** durante a conversa. O cancelamento de eco cobre as vozes, mas não o som da transmissão: se ele sair na caixa de som, o microfone o capta e os outros ouvem de novo.
-- Por enquanto, um espectador por vez é o caso testado (o limite planejado é 4).
+- A sala termina quando quem a abriu sai (é a máquina dele que hospeda a sinalização e o túnel).
+- Cada transmissão sobe 2,5–6 Mbps para cada pessoa que assiste: com 4 assistindo, quem transmite precisa de uns 16–24 Mbps de upload.
 
 ## Instalação
 
@@ -83,24 +85,28 @@ O Ubuntu 22.04 (Zorin 17) não serve: traz GStreamer 1.20, e o Harmony precisa d
 
 Abra **Harmony** pelo menu de aplicativos, ou rode `harmony` no terminal.
 
-- **Transmitir:** escolha o nome, o áudio e a qualidade, e clique em *Começar a transmitir*. O sistema pergunta o que compartilhar; em seguida aparece o link da sala, com um botão para copiá-lo. Mande o link para quem vai assistir.
-- **Entrar numa sala:** cole o link, digite seu nome, escolha o microfone (ou "Nenhum", para só ouvir) e clique em *Entrar*. O vídeo abre na janela; clique duas vezes para tela cheia.
+- **Criar uma sala:** escolha o nome e o microfone (ou "Nenhum", para só ouvir) e clique em *Criar sala*. Copie o link do convite (no meio da tela ou no botão de pessoas, no topo) e mande para quem vai participar. A sala dura enquanto você estiver nela.
+- **Entrar numa sala:** cole o link, digite seu nome, escolha o microfone e clique em *Entrar*.
+- **Transmitir:** na sala, clique em *Transmitir*, escolha a qualidade e o áudio e clique em *Escolher a tela*; o sistema pergunta o que compartilhar. Durante a transmissão, o botão *Transmitindo* troca o áudio ou para.
+- **Assistir:** cada transmissão no ar aparece num cartão embaixo; clique em *Assistir*. A primeira fica em destaque (clique duas vezes para tela cheia); as outras aparecem em miniatura — clique numa para destacá-la. Cada cartão tem o volume daquela transmissão.
 - **Chat:** o botão *Chat* no topo abre o painel de mensagens (com o número de mensagens não lidas). As mensagens vão direto para quem está na sala, não passam por servidor e não ficam guardadas: quem entra depois não vê as anteriores.
-- **Voz:** quem transmite tem o microfone e o volume de cada pessoa na própria tela. Quem assiste tem, no topo do vídeo, o botão do microfone e um painel com o volume da transmissão, o de cada pessoa e quem está falando.
+- **Voz:** o botão do microfone fica no topo; o botão de pessoas mostra quem está na sala, o volume de cada um e quem está falando.
 
 Quem tem o app instalado pode simplesmente clicar no link do convite: a página abre o Harmony direto na sala (link `harmony://<endereço>/s/<id>`). Pelo terminal: `harmony 'https://…trycloudflare.com/s/<id>'`.
 
 ### Linha de comando
 
-Os binários da prova de conceito continuam disponíveis:
+Os binários de linha de comando entram na mesma sala que o app (bom para testes):
 
 ```bash
 harmony-signaling                                    # servidor de sinalização (padrão 127.0.0.1:8080)
-harmony-send                                         # transmite (portal no Wayland, ximagesrc no X11)
+harmony-send                                         # cria a sala e transmite (portal no Wayland, ximagesrc no X11)
 harmony-send --source test --audio test              # padrões de teste, sem capturar nada
 harmony-send --app firefox --app spotify             # só o som desses apps
 harmony-send --mic default                           # com voz (padrão do CLI: --mic none)
-harmony-recv '<link do convite>'                     # assiste
+harmony-recv '<link do convite>'                     # entra e assiste a quem transmite
+harmony-recv --share test '<link do convite>'        # entra transmitindo um padrão de teste
+harmony-recv --no-watch '<link do convite>'          # entra sem assistir (só voz e chat)
 ```
 
 ### Variáveis de ambiente
@@ -111,6 +117,7 @@ harmony-recv '<link do convite>'                     # assiste
 | `HARMONY_SIGNALING_URL` + `HARMONY_PUBLIC_URL` | Usar um servidor de sinalização já existente, em vez de subir um local |
 | `HARMONY_STUN_URLS` | Servidores STUN, separados por vírgula (padrão `stun:stun.l.google.com:19302`) |
 | `HARMONY_VOICE_OUTPUT` | Manda as vozes recebidas para outro sink do PipeWire (testes) |
+| `HARMONY_TEST_SCREEN=1` | No app, transmite um padrão de teste em vez da tela, sem abrir o portal (testes) |
 | `RUST_LOG` | Nível de log (`info`, `debug`, …) |
 
 Veja `.env.example` para as variáveis do servidor de sinalização.
@@ -175,7 +182,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.3.4: reconexão automática de quem assiste
 - [x] v0.3.5: um codificador de vídeo por transmissão, compartilhado por todos os espectadores
 - [x] v0.4: chat de texto na sala, direto entre os computadores, sem histórico
-- [ ] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
+- [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [ ] v0.6: imagens e arquivos no chat
 - [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

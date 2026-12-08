@@ -1,39 +1,35 @@
-//! Host pipeline: the transmission is encoded once and shared through `tee`s
-//! after the payloaders; per viewer a bin holds only queues and `webrtcbin`.
+//! Sharing the screen: the transmission is encoded once and shared through
+//! `tee`s after the payloaders; per watcher a bin holds only queues and a
+//! send-only `webrtcbin` (a connection of its own, apart from the mesh).
 //!
 //! ```text
 //! video src → videorate → videoscale → videoconvert → caps → valve → queue
-//!           → h264 enc → rtph264pay → tee ─┬→ viewer bin
+//!           → h264 enc → rtph264pay → tee ─┬→ watcher bin
 //! audio src → audioconvert → audioresample → caps → valve → queue
-//!           → opusenc → rtpopuspay → tee ──┤
-//! microphone (crate::voice) ─────────────→ tee ─┘
-//! viewer bin: queue (video RTP) ─┐ (sendonly)
-//!             queue (audio RTP) ─┤ (sendonly)
-//!             queue → rtpopuspay (voice) ─┴→ webrtcbin (voice: sendrecv)
+//!           → opusenc → rtpopuspay → tee ──┘
+//! watcher bin: queue (video RTP) ─┐
+//!              queue (audio RTP) ─┴→ webrtcbin (both sendonly)
 //! ```
 //!
 //! One encoder for everyone: the cost of sharing does not grow with the
-//! viewers, and no encoder is torn down while the transmission runs
+//! watchers, and no encoder is torn down while the transmission runs
 //! (destroying one NVENC session while another encoded crashed the NVIDIA
 //! driver). The valves stop the encoders while nobody watches.
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
-use std::sync::Arc;
 
 use gst::prelude::*;
 use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection, WebRTCSDPType};
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::client::SignalingSender;
-use harmony_protocol::{ChatMessage, IceServer, PeerId, ServerMessage};
-use tokio::sync::mpsc::UnboundedSender;
+use harmony_protocol::{PeerId, ServerMessage};
 
-use crate::chat::{Chat, ChatIncoming};
 use crate::encoder::H264Encoder;
 use crate::ice::WebrtcIce;
+use crate::peer::Route;
 use crate::util::{capsfilter, discard, make, make_with, remove_bin};
-use crate::voice::{Microphone, Voice, is_voice};
 use crate::{MediaError, PeerEvents, peer};
 
 const VIDEO_PT: u32 = 96;
@@ -72,60 +68,57 @@ pub struct SenderConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    /// Video bitrate (the same stream goes to every viewer).
+    /// Video bitrate (the same stream goes to every watcher).
     pub bitrate_kbps: u32,
-    /// Voice chat with the viewers.
-    pub microphone: Microphone,
 }
 
-struct Viewer {
+struct Watcher {
     bin: gst::Bin,
     webrtc: gst::Element,
     tee_pads: Vec<gst::Pad>,
 }
 
-/// An encoded stream shared by all viewers.
+/// An encoded stream shared by all watchers.
 struct Shared {
-    /// After the payloader: one pad per viewer.
+    /// After the payloader: one pad per watcher.
     tee: gst::Element,
-    /// Closed (dropping) while there is no viewer.
+    /// Closed (dropping) while nobody watches.
     valve: gst::Element,
     encoder: gst::Element,
+}
+
+/// Where the watchers' connections are set up: the signaling connection
+/// and our id in the room (which names our transmission), both new after a
+/// reconnect.
+pub struct SenderLink {
+    pub me: PeerId,
+    pub ice: WebrtcIce,
+    pub signaling: SignalingSender,
+    pub events: PeerEvents,
 }
 
 pub struct Sender {
     pipeline: gst::Pipeline,
     video: Shared,
     audio: Option<Shared>,
-    voice: Arc<Voice>,
-    chat: Arc<Chat>,
-    ice: WebrtcIce,
-    signaling: SignalingSender,
-    events: PeerEvents,
-    viewers: HashMap<PeerId, Viewer>,
+    link: SenderLink,
+    watchers: HashMap<PeerId, Watcher>,
 }
 
 impl Sender {
-    pub fn new(
-        config: SenderConfig,
-        signaling: SignalingSender,
-        events: PeerEvents,
-        chat: UnboundedSender<ChatIncoming>,
-    ) -> Result<Self, MediaError> {
+    pub fn new(config: &SenderConfig, link: SenderLink) -> Result<Self, MediaError> {
         let pipeline = gst::Pipeline::with_name("harmony-send");
-        let video = build_video(&pipeline, &config)?;
+        // A capture source could otherwise become the clock: the portal's
+        // only advances on damage, PipeWire's only while sound plays.
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let video = build_video(&pipeline, config)?;
         let audio = build_audio(&pipeline, &config.audio)?;
-        let voice = Arc::new(Voice::new(&pipeline, &config.microphone)?);
         Ok(Self {
             pipeline,
             video,
             audio,
-            voice,
-            chat: Chat::new(chat),
-            ice: WebrtcIce::default(),
-            signaling,
-            events,
-            viewers: HashMap::new(),
+            link,
+            watchers: HashMap::new(),
         })
     }
 
@@ -133,9 +126,18 @@ impl Sender {
         &self.pipeline
     }
 
-    /// ICE servers received in `joined`; used for viewers added afterwards.
-    pub fn set_ice_servers(&mut self, servers: &[IceServer]) {
-        self.ice = WebrtcIce::from_servers(servers);
+    /// After joining the room again: new connections go through `link`
+    /// (the old ones went with [`Self::drop_watchers`]; watchers ask again).
+    pub fn relink(&mut self, link: SenderLink) {
+        self.drop_watchers();
+        self.link = link;
+    }
+
+    /// Closes every watcher's connection (we left the room).
+    pub fn drop_watchers(&mut self) {
+        for peer in self.watchers.keys().copied().collect::<Vec<_>>() {
+            self.remove_watcher(peer);
+        }
     }
 
     pub fn start(&self) -> Result<(), MediaError> {
@@ -147,30 +149,16 @@ impl Sender {
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 
-    pub fn viewer_count(&self) -> usize {
-        self.viewers.len()
+    pub fn watcher_count(&self) -> usize {
+        self.watchers.len()
     }
 
-    pub fn has_microphone(&self) -> bool {
-        self.voice.has_microphone()
+    pub fn is_watched_by(&self, peer: PeerId) -> bool {
+        self.watchers.contains_key(&peer)
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.voice.set_muted(muted);
-    }
-
-    /// A viewer's voice volume, 0.0–2.0.
-    pub fn set_volume(&self, peer: PeerId, volume: f64) {
-        self.voice.set_volume(peer, volume);
-    }
-
-    /// Sends a chat message to every viewer; returns how many got it.
-    pub fn send_chat(&self, message: &ChatMessage) -> usize {
-        self.chat.send(message)
-    }
-
-    /// Asks the video encoder for a key frame, so a viewer that just
-    /// connected gets a picture without waiting for the next GOP. Viewers
+    /// Asks the video encoder for a key frame, so a watcher that just
+    /// connected gets a picture without waiting for the next GOP. Watchers
     /// also ask by themselves (RTCP PLI); this saves a round trip.
     pub fn request_keyframe(&self) {
         let event = gst::event::CustomUpstream::new(
@@ -185,36 +173,32 @@ impl Sender {
 
     /// Opens the encoders' valves while someone watches.
     fn update_valves(&self) {
-        let idle = self.viewers.is_empty();
+        let idle = self.watchers.is_empty();
         for shared in std::iter::once(&self.video).chain(self.audio.as_ref()) {
             shared.valve.set_property("drop", idle);
         }
     }
 
-    /// Reacts to room events and to the viewers' answers and candidates.
+    /// Applies the watchers' answers and candidates (the ones for our
+    /// transmission's connections).
     pub fn handle(&mut self, msg: &ServerMessage) -> Result<(), MediaError> {
+        let me = Some(self.link.me);
         match msg {
-            ServerMessage::PeerJoined { peer_id, name } => {
-                tracing::info!(peer = %peer_id, name, "viewer joined");
-                self.add_viewer(*peer_id)
+            ServerMessage::Answer { from, sdp, stream } if *stream == me => {
+                match self.watchers.get(from) {
+                    Some(watcher) => peer::set_remote(&watcher.webrtc, WebRTCSDPType::Answer, sdp),
+                    None => Ok(()),
+                }
             }
-            ServerMessage::PeerLeft { peer_id, name } => {
-                tracing::info!(peer = %peer_id, name, "viewer left");
-                self.remove_viewer(*peer_id);
-                Ok(())
-            }
-            ServerMessage::Answer { from, sdp } => match self.viewers.get(from) {
-                Some(viewer) => peer::set_remote(&viewer.webrtc, WebRTCSDPType::Answer, sdp),
-                None => Ok(()),
-            },
             ServerMessage::Candidate {
                 from,
                 candidate,
                 sdp_m_line_index,
+                stream,
                 ..
-            } => {
-                if let Some(viewer) = self.viewers.get(from) {
-                    peer::add_candidate(&viewer.webrtc, *sdp_m_line_index, candidate);
+            } if *stream == me => {
+                if let Some(watcher) = self.watchers.get(from) {
+                    peer::add_candidate(&watcher.webrtc, *sdp_m_line_index, candidate);
                 }
                 Ok(())
             }
@@ -222,10 +206,17 @@ impl Sender {
         }
     }
 
-    fn add_viewer(&mut self, peer_id: PeerId) -> Result<(), MediaError> {
-        let bin = gst::Bin::with_name(&format!("viewer-{peer_id}"));
+    /// Someone asked to watch: opens a connection to them and offers.
+    pub fn add_watcher(&mut self, peer_id: PeerId) -> Result<(), MediaError> {
+        self.remove_watcher(peer_id);
+        tracing::info!(peer = %peer_id, "starts watching");
+        let route = Route {
+            peer: peer_id,
+            stream: Some(self.link.me),
+        };
+        let bin = gst::Bin::with_name(&format!("watcher-{peer_id}"));
         let webrtc = make_with("webrtcbin", &[("bundle-policy", "max-bundle")])?;
-        self.ice.apply(&webrtc);
+        self.link.ice.apply(&webrtc);
         bin.add(&webrtc)?;
 
         add_branch(&bin, &webrtc, &[rtp_queue()?], "video")?;
@@ -233,43 +224,27 @@ impl Sender {
             add_branch(&bin, &webrtc, &[rtp_queue()?], "audio")?;
         }
 
-        let voice_input = self.voice.offer_track(&bin, &webrtc)?;
-        // The viewer's voice; nothing else is expected from a viewer.
-        // Weak: the closure lives inside the pipeline, which `Voice` holds.
-        let voice = Arc::downgrade(&self.voice);
+        // Nothing is expected back on this connection.
         let weak_bin = bin.downgrade();
         webrtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
                 return;
             }
-            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-            let result = if is_voice(&caps) {
-                match voice.upgrade() {
-                    Some(voice) => voice.play(peer_id, pad),
-                    None => Ok(()),
-                }
-            } else {
-                tracing::warn!(%caps, "discarding unexpected stream from a viewer");
-                match weak_bin.upgrade() {
-                    Some(bin) => discard(&bin, pad),
-                    None => Ok(()),
-                }
-            };
-            if let Err(err) = result {
-                tracing::error!(peer = %peer_id, "cannot play incoming stream: {err}");
+            tracing::warn!(peer = %peer_id, "discarding unexpected stream from a watcher");
+            if let Some(bin) = weak_bin.upgrade()
+                && let Err(err) = discard(&bin, pad)
+            {
+                tracing::warn!("{err}");
             }
         });
 
         peer::connect_ice(
             &webrtc,
-            peer_id,
-            self.signaling.clone(),
-            self.events.clone(),
+            route,
+            self.link.signaling.clone(),
+            self.link.events.clone(),
         );
-        peer::offer_on_negotiation(&webrtc, peer_id, self.signaling.clone());
-        // After the offer handler (opening may ask for the offer at once)
-        // and before the media has caps, so the first offer includes it.
-        self.chat.open(peer_id, &webrtc);
+        peer::offer_on_negotiation(&webrtc, route, self.link.signaling.clone());
 
         self.pipeline.add(&bin)?;
         // Bring the bin up before data arrives so the tee never pushes into a
@@ -291,13 +266,10 @@ impl Sender {
             tee_pad.link(&ghost)?;
             tee_pads.push(tee_pad);
         }
-        if let Some(input) = voice_input {
-            tee_pads.extend(self.voice.feed(&input)?);
-        }
 
-        self.viewers.insert(
+        self.watchers.insert(
             peer_id,
-            Viewer {
+            Watcher {
                 bin,
                 webrtc,
                 tee_pads,
@@ -307,15 +279,14 @@ impl Sender {
         Ok(())
     }
 
-    /// Drops a viewer whose connection failed, without waiting for the
-    /// signaling server's `peer-left` (which may never come).
-    pub fn remove_viewer(&mut self, peer_id: PeerId) {
-        let Some(viewer) = self.viewers.remove(&peer_id) else {
+    /// Stops sending to someone (stopped watching, left, or the connection
+    /// failed).
+    pub fn remove_watcher(&mut self, peer_id: PeerId) {
+        let Some(watcher) = self.watchers.remove(&peer_id) else {
             return;
         };
-        self.voice.stop(peer_id);
-        self.chat.remove(peer_id);
-        remove_bin(viewer.bin, viewer.tee_pads);
+        tracing::info!(peer = %peer_id, "stops watching");
+        remove_bin(watcher.bin, watcher.tee_pads);
         self.update_valves();
     }
 }
@@ -459,7 +430,7 @@ fn build_audio(
     }))
 }
 
-/// Starts closed: nothing is encoded until the first viewer. Caps and other
+/// Starts closed: nothing is encoded until the first watcher. Caps and other
 /// sticky events still pass, so the stream is described from the start.
 fn closed_valve() -> Result<gst::Element, MediaError> {
     make_with(
@@ -468,7 +439,7 @@ fn closed_valve() -> Result<gst::Element, MediaError> {
     )
 }
 
-/// Per viewer, after the shared encoder: keeps a slow connection from
+/// Per watcher, after the shared encoder: keeps a slow connection from
 /// stalling the others. Measured in time because it holds RTP packets (a key
 /// frame alone is dozens of them).
 fn rtp_queue() -> Result<gst::Element, MediaError> {

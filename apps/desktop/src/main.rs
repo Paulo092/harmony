@@ -6,9 +6,10 @@
 
 mod appimage;
 mod chat_panel;
-mod host;
 mod relay;
-mod viewer;
+mod room;
+mod room_page;
+mod share;
 mod voice_panel;
 mod window;
 
@@ -29,6 +30,23 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME
         .get()
         .unwrap_or_else(|| unreachable!("the runtime is created at startup"))
+}
+
+/// Padding inside the room's shelf cards (libadwaita's `.card` has none).
+const STYLE: &str = ".harmony-tile { padding: 12px; }";
+
+/// Loads [`STYLE`] once GTK is up.
+fn app_style() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(STYLE);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 }
 
 fn main() -> anyhow::Result<glib::ExitCode> {
@@ -56,6 +74,7 @@ fn main() -> anyhow::Result<glib::ExitCode> {
         // Several windows may run at once (e.g. host and viewer on one machine).
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    app.connect_startup(|_| app_style());
     app.connect_activate(move |app| window::build(app, link.clone()));
     // The link was read above; GApplication must not parse it as a file.
     Ok(app.run_with_args(&[] as &[&str]))

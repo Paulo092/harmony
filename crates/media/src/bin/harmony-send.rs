@@ -1,18 +1,20 @@
-//! v0.1 proof of concept: share the screen and system audio with the viewers
-//! of a new room.
+//! Opens a room and shares the screen and system audio in it; watches
+//! whoever else shares. Every line typed goes to the room's chat.
+
+mod cli;
 
 use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use harmony_audio_patchbay::{AppKey, Rules};
 use harmony_capture::{PortalCapture, SessionKind};
-use harmony_media::encoder::H264Encoder;
 use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
 use harmony_media::session::{
-    HostEnd, HostEvent, HostSession, chat_from_stdin, chat_line, run_host,
+    RoomEntry, RoomSession, SessionControl, Sharing, chat_from_stdin, run_room,
 };
 use harmony_media::system_audio::SystemAudio;
-use harmony_media::voice::Microphone;
 use tracing_subscriber::EnvFilter;
+
+use cli::Mic;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Source {
@@ -30,30 +32,8 @@ enum Audio {
     Test,
 }
 
-/// Microphone for the voice chat.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Mic {
-    /// Listen only.
-    None,
-    /// The system's default input.
-    Default,
-    /// Quiet test tone.
-    Test,
-}
-
-impl Mic {
-    fn microphone(self, source: Option<String>) -> Microphone {
-        match (self, source) {
-            (Self::None, _) => Microphone::None,
-            (Self::Default, Some(source)) => Microphone::Target(source),
-            (Self::Default, None) => Microphone::Default,
-            (Self::Test, _) => Microphone::Test,
-        }
-    }
-}
-
 #[derive(Debug, Parser)]
-#[command(about = "Share your screen in a new Harmony room")]
+#[command(about = "Open a Harmony room and share your screen in it")]
 struct Args {
     /// Signaling WebSocket URL.
     #[arg(
@@ -83,7 +63,7 @@ struct Args {
     max_height: u32,
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
     fps: u32,
-    /// Video bitrate per viewer, kbit/s.
+    /// Video bitrate (the same for every watcher), kbit/s.
     #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u32).range(500..=20000))]
     bitrate: u32,
     /// Force an encoder: vah264enc, nvh264enc or x264enc.
@@ -101,6 +81,9 @@ struct Args {
     /// Portal restore token printed by a previous run (skips the dialog).
     #[arg(long, env = "HARMONY_RESTORE_TOKEN")]
     restore_token: Option<String>,
+    /// Do not watch other people's transmissions.
+    #[arg(long)]
+    no_watch: bool,
 }
 
 #[tokio::main]
@@ -113,12 +96,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     harmony_media::init()?;
 
-    let encoder = match &args.encoder {
-        Some(name) => H264Encoder::from_factory_name(name)
-            .with_context(|| format!("unknown encoder {name}"))?,
-        None => H264Encoder::detect()?,
-    };
-    tracing::info!(encoder = encoder.factory_name(), "video encoder");
+    let encoder = cli::encoder(args.encoder.as_deref())?;
 
     let use_portal = match args.source {
         Source::Portal => true,
@@ -161,62 +139,41 @@ async fn main() -> anyhow::Result<()> {
         (None, _) => AudioSource::None,
     };
 
-    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut names = std::collections::HashMap::new();
-        while let Some(event) = events.recv().await {
-            match event {
-                HostEvent::RoomReady { invite } => {
-                    println!(
-                        "\nSala criada. Mande este link para quem vai assistir:\n  {invite}\n"
-                    );
-                    println!("Quem assiste (v0.1): harmony-recv {invite}\n");
-                    println!("(Para conversar no chat, digite e tecle Enter.)\n");
-                }
-                HostEvent::ViewerJoined { peer, name } => {
-                    println!("{name} entrou na sala.");
-                    names.insert(peer, name);
-                }
-                HostEvent::ViewerUnreachable { .. } => println!(
-                    "Não foi possível conectar direto a um espectador: a rede de um dos lados \
-                     bloqueia conexões diretas."
-                ),
-                HostEvent::ViewerConnected { .. }
-                | HostEvent::ViewerInterrupted { .. }
-                | HostEvent::ViewerLeft { .. }
-                | HostEvent::SignalingLost => {}
-                HostEvent::Voice(event) => tracing::info!(?event, "voice"),
-                HostEvent::Chat(event) => println!("{}", chat_line(&event, &names)),
-            }
-        }
-    });
-
-    let session = HostSession {
-        server: args.server,
-        public_url: args.public_url,
-        name: args.name,
-        sender: SenderConfig {
-            video,
-            audio,
-            encoder,
-            max_width: args.max_height * 16 / 9,
-            max_height: args.max_height,
-            fps: args.fps,
-            bitrate_kbps: args.bitrate,
-            microphone: args.mic.microphone(args.mic_source),
-        },
+    let config = SenderConfig {
+        video,
+        audio,
+        encoder,
+        max_width: args.max_height * 16 / 9,
+        max_height: args.max_height,
+        fps: args.fps,
+        bitrate_kbps: args.bitrate,
     };
     let (controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Taken once the room is open; the capture and the virtual audio
+    // source live as long as the transmission.
+    controls
+        .send(SessionControl::StartSharing(Box::new(Sharing {
+            config,
+            keep_alive: Box::new((portal, system_audio)),
+        })))
+        .map_err(|_| anyhow::anyhow!("session gone"))?;
+    let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+    cli::print_events(events, controls.clone(), !args.no_watch);
     chat_from_stdin(controls);
-    let end = run_host(session, events_tx, controls_rx, async {
+
+    let session = RoomSession {
+        entry: RoomEntry::Create {
+            server: args.server,
+            public_url: args.public_url,
+        },
+        name: args.name,
+        microphone: args.mic.microphone(args.mic_source),
+    };
+    let end = run_room(session, events_tx, controls_rx, async {
         let _ = tokio::signal::ctrl_c().await;
     })
-    .await;
-    drop(system_audio);
-    drop(portal);
-    if end? == HostEnd::Alone {
-        println!("Sem espectadores e sem servidor de sinalização: encerrando.");
-    }
+    .await?;
+    cli::print_end(&end);
     Ok(())
 }
 

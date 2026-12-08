@@ -130,7 +130,7 @@ impl ChatPanel {
         panel
     }
 
-    /// Someone is in the room; says so in the chat the first time.
+    /// Someone arrived; says so in the chat the first time.
     pub fn joined(&self, peer: PeerId, name: &str) {
         let known = self
             .names

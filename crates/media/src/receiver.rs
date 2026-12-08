@@ -1,106 +1,88 @@
-//! Viewer pipeline: `webrtcbin` answering the host's offer. Only H.264 video
-//! and Opus audio are decoded (fixed chains, no `decodebin`); any other
-//! incoming stream is discarded.
+//! Watching someone's transmission: a pipeline with one `webrtcbin`
+//! answering the sharer's offer (a connection of its own, apart from the
+//! mesh). Only H.264 video and Opus audio are decoded (fixed chains, no
+//! `decodebin`); any other incoming stream is discarded.
 //!
 //! Video goes to `autovideosink` unless the caller supplies a sink (the
 //! desktop app passes `gtk4paintablesink`).
-//!
-//! Voice (see [`crate::voice`]): the host's connection carries a voice track
-//! both ways, and every other viewer gets a voice-only connection. Whoever
-//! was in the room first offers it, so a viewer offers to those who join
-//! after it and answers those already there.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use gst::prelude::*;
 use gst_webrtc::WebRTCSDPType;
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::client::SignalingSender;
-use harmony_protocol::{ChatMessage, PeerId, ServerMessage};
-use tokio::sync::mpsc::UnboundedSender;
+use harmony_protocol::{PeerId, ServerMessage};
 
-use crate::chat::{Chat, ChatIncoming};
 use crate::ice::WebrtcIce;
-use crate::util::{discard, make, make_with, remove_bin};
-use crate::voice::{Microphone, Voice, is_voice, voice_mline};
+use crate::peer::Route;
+use crate::util::{make, make_with};
 use crate::{MediaError, PeerEvents, peer};
 
 const TRANSMISSION_VOLUME: &str = "transmission-volume";
+
+/// `webrtcbin` jitter buffer, within the 50–100 ms the design allows.
+pub const DEFAULT_LATENCY_MS: u32 = 75;
 
 pub struct ReceiverConfig {
     /// `webrtcbin` jitter buffer, 50–100 ms.
     pub latency_ms: u32,
     /// Where decoded video goes; `None` opens an `autovideosink` window.
     pub video_sink: Option<gst::Element>,
-    /// Voice chat with the host and the other viewers.
-    pub microphone: Microphone,
+    /// The transmission's audio, 0.0–2.0.
+    pub volume: f64,
 }
 
 impl Default for ReceiverConfig {
     fn default() -> Self {
         Self {
-            latency_ms: 75,
+            latency_ms: DEFAULT_LATENCY_MS,
             video_sink: None,
-            microphone: Microphone::None,
+            volume: 1.0,
         }
     }
-}
-
-/// A voice-only connection to another viewer.
-struct VoicePeer {
-    bin: gst::Bin,
-    webrtc: gst::Element,
-    tee_pad: Option<gst::Pad>,
 }
 
 pub struct Receiver {
     pipeline: gst::Pipeline,
     webrtc: gst::Element,
-    host: PeerId,
-    latency_ms: u32,
-    ice: WebrtcIce,
+    sharer: PeerId,
     signaling: SignalingSender,
-    events: PeerEvents,
-    voice: Arc<Voice>,
-    chat: Arc<Chat>,
-    voice_peers: HashMap<PeerId, VoicePeer>,
     /// The caller's video sink, handed back by [`Receiver::stop`].
     video_sink: Option<gst::Element>,
 }
 
 impl Receiver {
+    /// Gets ready for `sharer`'s offer (it comes after we send `watch`).
     pub fn new(
-        host: PeerId,
+        sharer: PeerId,
         ice: &WebrtcIce,
         config: &ReceiverConfig,
         signaling: SignalingSender,
         events: PeerEvents,
-        chat: UnboundedSender<ChatIncoming>,
     ) -> Result<Self, MediaError> {
-        let pipeline = gst::Pipeline::with_name("harmony-recv");
+        let pipeline = gst::Pipeline::with_name(&format!("harmony-watch-{sharer}"));
+        // The transmission's `pipewiresink` would otherwise become the clock,
+        // and it only advances while sound plays.
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         let webrtc = make_webrtcbin(config.latency_ms, ice)?;
         pipeline.add(&webrtc)?;
-        peer::connect_ice(&webrtc, host, signaling.clone(), events.clone());
-        // The host offers, and opens the chat channel.
-        let chat = Chat::new(chat);
-        chat.accept(host, &webrtc);
-        let voice = Arc::new(Voice::new(&pipeline, &config.microphone)?);
+        let route = Route {
+            peer: sharer,
+            stream: Some(sharer),
+        };
+        peer::connect_ice(&webrtc, route, signaling.clone(), events);
 
         let weak = pipeline.downgrade();
         // Taken by the first video stream; later ones fall back to autovideosink.
         let video_sink = Mutex::new(config.video_sink.clone());
-        // Weak: the closure lives inside the pipeline, which `Voice` holds.
-        let host_voice = Arc::downgrade(&voice);
+        let volume = config.volume;
         webrtc.connect_pad_added(move |_, pad| {
             let Some(pipeline) = weak.upgrade() else {
                 return;
             };
-            let Some(host_voice) = host_voice.upgrade() else {
-                return;
-            };
-            if let Err(err) = decode_stream(&pipeline, pad, &video_sink, &host_voice, host) {
+            if let Err(err) = decode_stream(&pipeline, pad, &video_sink, volume) {
                 tracing::error!("cannot play incoming stream: {err}");
             }
         });
@@ -108,14 +90,8 @@ impl Receiver {
         Ok(Self {
             pipeline,
             webrtc,
-            host,
-            latency_ms: config.latency_ms,
-            ice: ice.clone(),
+            sharer,
             signaling,
-            events,
-            voice,
-            chat,
-            voice_peers: HashMap::new(),
             video_sink: config.video_sink.clone(),
         })
     }
@@ -144,47 +120,29 @@ impl Receiver {
         }
     }
 
-    /// Sends a chat message to everyone connected; returns how many got it.
-    pub fn send_chat(&self, message: &ChatMessage) -> usize {
-        self.chat.send(message)
-    }
-
-    pub fn has_microphone(&self) -> bool {
-        self.voice.has_microphone()
-    }
-
-    pub fn set_muted(&self, muted: bool) {
-        self.voice.set_muted(muted);
-    }
-
-    /// Someone's voice volume, 0.0–2.0.
-    pub fn set_volume(&self, peer: PeerId, volume: f64) {
-        self.voice.set_volume(peer, volume);
-    }
-
     /// The transmission's audio volume, 0.0–2.0.
-    pub fn set_transmission_volume(&self, volume: f64) {
+    pub fn set_volume(&self, volume: f64) {
         if let Some(element) = self.pipeline.by_name(TRANSMISSION_VOLUME) {
             element.set_property("volume", volume.clamp(0.0, 2.0));
         }
     }
 
-    /// Answers the host's offer, sets up voice with the other viewers and
-    /// applies everyone's candidates.
+    /// Answers the sharer's offer and applies its candidates (the ones for
+    /// this transmission's connection).
     pub fn handle(&mut self, msg: &ServerMessage) -> Result<(), MediaError> {
+        let ours = Some(self.sharer);
         match msg {
-            ServerMessage::Offer { from, sdp } if *from == self.host => {
+            ServerMessage::Offer { from, sdp, stream }
+                if *from == self.sharer && *stream == ours =>
+            {
                 peer::set_remote_and_wait(&self.webrtc, WebRTCSDPType::Offer, sdp)?;
-                if let Some(mline) = voice_mline(sdp) {
-                    let container = self.pipeline.upcast_ref::<gst::Bin>();
-                    if let Err(err) = self.voice.answer_track(container, &self.webrtc, mline) {
-                        tracing::warn!("cannot send voice to the host: {err}");
-                    }
-                }
                 peer::create_description(
                     &self.webrtc,
                     WebRTCSDPType::Answer,
-                    self.host,
+                    Route {
+                        peer: self.sharer,
+                        stream: ours,
+                    },
                     self.signaling.clone(),
                 );
                 Ok(())
@@ -193,139 +151,14 @@ impl Receiver {
                 from,
                 candidate,
                 sdp_m_line_index,
+                stream,
                 ..
-            } => {
-                let webrtc = if *from == self.host {
-                    Some(&self.webrtc)
-                } else {
-                    self.voice_peers.get(from).map(|p| &p.webrtc)
-                };
-                if let Some(webrtc) = webrtc {
-                    peer::add_candidate(webrtc, *sdp_m_line_index, candidate);
-                }
-                Ok(())
-            }
-            // A viewer who joined after us: we offer.
-            ServerMessage::PeerJoined { peer_id, name } => {
-                tracing::info!(peer = %peer_id, name, "voice: viewer joined");
-                self.add_voice_peer(*peer_id, true)
-            }
-            // A viewer who was here before us offers.
-            ServerMessage::Offer { from, sdp } => {
-                if !self.voice_peers.contains_key(from) {
-                    self.add_voice_peer(*from, false)?;
-                }
-                let Some(voice_peer) = self.voice_peers.get_mut(from) else {
-                    return Ok(());
-                };
-                peer::set_remote_and_wait(&voice_peer.webrtc, WebRTCSDPType::Offer, sdp)?;
-                if let Some(mline) = voice_mline(sdp) {
-                    match self
-                        .voice
-                        .answer_track(&voice_peer.bin, &voice_peer.webrtc, mline)
-                    {
-                        Ok(tee_pad) => voice_peer.tee_pad = tee_pad,
-                        Err(err) => tracing::warn!(peer = %from, "cannot send voice: {err}"),
-                    }
-                }
-                peer::create_description(
-                    &voice_peer.webrtc,
-                    WebRTCSDPType::Answer,
-                    *from,
-                    self.signaling.clone(),
-                );
-                Ok(())
-            }
-            ServerMessage::Answer { from, sdp } => {
-                if let Some(voice_peer) = self.voice_peers.get(from) {
-                    peer::set_remote(&voice_peer.webrtc, WebRTCSDPType::Answer, sdp)?;
-                }
-                Ok(())
-            }
-            ServerMessage::PeerLeft { peer_id, .. } => {
-                self.remove_voice_peer(*peer_id);
+            } if *from == self.sharer && *stream == ours => {
+                peer::add_candidate(&self.webrtc, *sdp_m_line_index, candidate);
                 Ok(())
             }
             _ => Ok(()),
         }
-    }
-
-    fn add_voice_peer(&mut self, peer_id: PeerId, offer: bool) -> Result<(), MediaError> {
-        if peer_id == self.host {
-            return Ok(());
-        }
-        self.remove_voice_peer(peer_id);
-        let bin = gst::Bin::with_name(&format!("voice-peer-{peer_id}"));
-        let webrtc = make_webrtcbin(self.latency_ms, &self.ice)?;
-        bin.add(&webrtc)?;
-
-        let voice = Arc::downgrade(&self.voice);
-        let weak_bin = bin.downgrade();
-        webrtc.connect_pad_added(move |_, pad| {
-            if pad.direction() != gst::PadDirection::Src {
-                return;
-            }
-            let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-            let result = if is_voice(&caps) {
-                match voice.upgrade() {
-                    Some(voice) => voice.play(peer_id, pad),
-                    None => Ok(()),
-                }
-            } else {
-                tracing::warn!(%caps, "discarding unexpected stream from a viewer");
-                match weak_bin.upgrade() {
-                    Some(bin) => discard(&bin, pad),
-                    None => Ok(()),
-                }
-            };
-            if let Err(err) = result {
-                tracing::error!(peer = %peer_id, "cannot play voice: {err}");
-            }
-        });
-        peer::connect_ice(
-            &webrtc,
-            peer_id,
-            self.signaling.clone(),
-            self.events.clone(),
-        );
-
-        let input = if offer {
-            // Listen first: without a microphone, opening the chat channel
-            // asks for the offer right away. And open it before the bin
-            // starts, so the offer includes it.
-            peer::offer_on_negotiation(&webrtc, peer_id, self.signaling.clone());
-            self.chat.open(peer_id, &webrtc);
-            self.voice.offer_track(&bin, &webrtc)?
-        } else {
-            self.chat.accept(peer_id, &webrtc);
-            None
-        };
-        self.pipeline.add(&bin)?;
-        bin.sync_state_with_parent()?;
-        let tee_pad = match input {
-            Some(input) => self.voice.feed(&input)?,
-            None => None,
-        };
-        self.voice_peers.insert(
-            peer_id,
-            VoicePeer {
-                bin,
-                webrtc,
-                tee_pad,
-            },
-        );
-        Ok(())
-    }
-
-    /// Ends the voice connection with another viewer (left, or its direct
-    /// connection failed).
-    pub fn remove_voice_peer(&mut self, peer_id: PeerId) {
-        let Some(voice_peer) = self.voice_peers.remove(&peer_id) else {
-            return;
-        };
-        self.voice.stop(peer_id);
-        self.chat.remove(peer_id);
-        remove_bin(voice_peer.bin, voice_peer.tee_pad.into_iter().collect());
     }
 }
 
@@ -350,7 +183,7 @@ fn make_webrtcbin(latency_ms: u32, ice: &WebrtcIce) -> Result<gst::Element, Medi
 /// Video decoders in order of preference, as for the encoder.
 const H264_DECODERS: [&str; 3] = ["vah264dec", "nvh264dec", "avdec_h264"];
 
-/// The only incoming streams the viewer decodes. Anything else the host
+/// The only incoming streams a watcher decodes. Anything else the sharer
 /// negotiates is discarded, so a hostile peer cannot reach a decoder for
 /// another format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,16 +212,12 @@ fn decode_stream(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
     video_sink: &Mutex<Option<gst::Element>>,
-    voice: &Voice,
-    host: PeerId,
+    volume: f64,
 ) -> Result<(), MediaError> {
     if pad.direction() != gst::PadDirection::Src {
         return Ok(());
     }
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-    if is_voice(&caps) {
-        return voice.play(host, pad);
-    }
     let chain = match Incoming::classify(&caps) {
         Some(Incoming::H264) => {
             tracing::info!("playing incoming H.264 video");
@@ -414,9 +243,10 @@ fn decode_stream(
                 make("audioconvert")?,
                 make("audioresample")?,
                 {
-                    let volume = make("volume")?;
-                    volume.set_property("name", TRANSMISSION_VOLUME);
-                    volume
+                    let element = make("volume")?;
+                    element.set_property("name", TRANSMISSION_VOLUME);
+                    element.set_property("volume", volume.clamp(0.0, 2.0));
+                    element
                 },
                 // `harmony.stream` keeps this sound out of any transmission
                 // (audio-patchbay's OWN_STREAM_KEY), even from another
@@ -449,6 +279,22 @@ fn decode_stream(
         .ok_or_else(|| gst::glib::bool_error!("first element has no sink pad"))?;
     pad.link(&sink)?;
     Ok(())
+}
+
+/// Loads the video decoder's plugin now, from the calling thread. Loading
+/// it the first time from a streaming thread (when a transmission arrives)
+/// crashed the NVIDIA plugin (`nvcodec`, CUDA initialisation) in a process
+/// already running other pipelines.
+pub(crate) fn preload_decoder() {
+    let loaded = H264_DECODERS
+        .into_iter()
+        .find_map(gst::ElementFactory::find)
+        .map(|factory| factory.load());
+    match loaded {
+        Some(Ok(factory)) => tracing::debug!(decoder = %factory.name(), "decoder plugin loaded"),
+        Some(Err(err)) => tracing::warn!("cannot load the video decoder: {err}"),
+        None => tracing::warn!("no H.264 decoder installed"),
+    }
 }
 
 fn make_h264_decoder() -> Result<gst::Element, MediaError> {

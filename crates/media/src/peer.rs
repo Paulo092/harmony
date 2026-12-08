@@ -7,9 +7,23 @@ use gstreamer as gst;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::client::SignalingSender;
-use harmony_protocol::{ClientMessage, PeerId};
+use harmony_protocol::{ClientMessage, PeerId, Stream};
 
 use crate::{MediaError, PeerEvent, PeerEvents, PeerLink};
+
+/// One connection: who is on the other side, and which of the connections
+/// with them (see [`Stream`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub peer: PeerId,
+    pub stream: Stream,
+}
+
+impl Route {
+    pub(crate) fn mesh(peer: PeerId) -> Self {
+        Self { peer, stream: None }
+    }
+}
 
 fn arg<T: for<'a> glib::value::FromValue<'a> + 'static>(
     values: &[glib::Value],
@@ -18,14 +32,15 @@ fn arg<T: for<'a> glib::value::FromValue<'a> + 'static>(
     values.get(i).and_then(|v| v.get::<T>().ok())
 }
 
-/// Sends local ICE candidates to `peer`, logs connection state changes and
-/// reports them on `events`.
+/// Sends local ICE candidates to the other side, logs connection state
+/// changes and reports them on `events`.
 pub(crate) fn connect_ice(
     webrtc: &gst::Element,
-    peer: PeerId,
+    route: Route,
     signaling: SignalingSender,
     events: PeerEvents,
 ) {
+    let Route { peer, stream } = route;
     webrtc.connect("on-ice-candidate", false, move |values| {
         let (Some(mline), Some(candidate)) = (arg::<u32>(values, 1), arg::<String>(values, 2))
         else {
@@ -36,12 +51,13 @@ pub(crate) fn connect_ice(
             candidate,
             sdp_mid: None,
             sdp_m_line_index: mline,
+            stream,
         });
         None
     });
     webrtc.connect_notify(Some("ice-connection-state"), move |webrtc, _| {
         let state = webrtc.property::<WebRTCICEConnectionState>("ice-connection-state");
-        tracing::info!(%peer, ?state, "ICE connection state");
+        tracing::info!(%peer, ?stream, ?state, "ICE connection state");
         let link = match state {
             WebRTCICEConnectionState::Connected | WebRTCICEConnectionState::Completed => {
                 PeerLink::Connected
@@ -50,32 +66,33 @@ pub(crate) fn connect_ice(
             WebRTCICEConnectionState::Failed | WebRTCICEConnectionState::Closed => PeerLink::Failed,
             _ => return,
         };
-        let _ = events.send(PeerEvent { peer, link });
+        let _ = events.send(PeerEvent { peer, stream, link });
     });
 }
 
-/// Creates an offer on `on-negotiation-needed` and sends it to `peer`.
+/// Creates an offer on `on-negotiation-needed` and sends it.
 pub(crate) fn offer_on_negotiation(
     webrtc: &gst::Element,
-    peer: PeerId,
+    route: Route,
     signaling: SignalingSender,
 ) {
     webrtc.connect("on-negotiation-needed", false, move |values| {
         if let Some(webrtc) = arg::<gst::Element>(values, 0) {
-            create_description(&webrtc, WebRTCSDPType::Offer, peer, signaling.clone());
+            create_description(&webrtc, WebRTCSDPType::Offer, route, signaling.clone());
         }
         None
     });
 }
 
 /// Runs `create-offer` or `create-answer`, applies the result locally and
-/// sends it to `peer`.
+/// sends it to the other side.
 pub(crate) fn create_description(
     webrtc: &gst::Element,
     kind: WebRTCSDPType,
-    peer: PeerId,
+    route: Route,
     signaling: SignalingSender,
 ) {
+    let Route { peer, stream } = route;
     let (action, field) = match kind {
         WebRTCSDPType::Answer => ("create-answer", "answer"),
         _ => ("create-offer", "offer"),
@@ -98,8 +115,16 @@ pub(crate) fn create_description(
             Ok(sdp) => {
                 tracing::debug!(%peer, "sending {field}:\n{sdp}");
                 signaling.send(match kind {
-                    WebRTCSDPType::Answer => ClientMessage::Answer { to: peer, sdp },
-                    _ => ClientMessage::Offer { to: peer, sdp },
+                    WebRTCSDPType::Answer => ClientMessage::Answer {
+                        to: peer,
+                        sdp,
+                        stream,
+                    },
+                    _ => ClientMessage::Offer {
+                        to: peer,
+                        sdp,
+                        stream,
+                    },
                 });
             }
             Err(err) => tracing::warn!(%peer, "could not serialise {field}: {err}"),

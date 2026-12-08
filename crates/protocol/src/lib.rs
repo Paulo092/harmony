@@ -16,7 +16,7 @@ mod room_id;
 
 pub use chat::{CHAT_CHANNEL, ChatError, ChatMessage, MAX_TEXT_CHARS};
 pub use messages::{
-    ClientMessage, ErrorCode, IceServer, MAX_NAME_CHARS, MAX_VIEWERS, PeerId, PeerInfo, Role,
-    ServerMessage,
+    ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
+    ServerMessage, Stream,
 };
-pub use room_id::{APP_SCHEME, RoomId, RoomIdError, signaling_url_from_invite};
+pub use room_id::{APP_SCHEME, RoomId, RoomIdError, invite_from_link, signaling_url_from_invite};

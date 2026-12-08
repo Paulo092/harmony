@@ -16,13 +16,14 @@ use tokio::process::{Child, Command};
 
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// Keeps the helper processes alive; dropping it stops them.
+/// Keeps the helper processes alive; [`Relay::stop`] (or dropping it) stops
+/// them.
 pub struct Relay {
     /// URL the host connects to.
     pub server: String,
     /// Base of the invite link sent to viewers.
     pub public_url: String,
-    _children: Vec<Child>,
+    children: Vec<Child>,
 }
 
 impl Relay {
@@ -33,7 +34,7 @@ impl Relay {
             return Ok(Self {
                 server,
                 public_url,
-                _children: Vec::new(),
+                children: Vec::new(),
             });
         }
 
@@ -51,7 +52,7 @@ impl Relay {
             return Ok(Self {
                 server,
                 public_url: local,
-                _children: vec![signaling],
+                children: vec![signaling],
             });
         }
 
@@ -59,8 +60,18 @@ impl Relay {
         Ok(Self {
             server,
             public_url,
-            _children: vec![signaling, tunnel],
+            children: vec![signaling, tunnel],
         })
+    }
+
+    /// Stops the helpers and waits for them to exit. Dropping only sends the
+    /// kill, leaving a zombie until something reaps it.
+    pub async fn stop(mut self) {
+        for child in &mut self.children {
+            if let Err(err) = child.kill().await {
+                tracing::warn!("cannot stop a helper process: {err}");
+            }
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harmony_protocol::{
-    ClientMessage, ErrorCode, IceServer, MAX_NAME_CHARS, MAX_VIEWERS, PeerId, PeerInfo, Role,
+    ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     RoomId, ServerMessage,
 };
 use tokio::sync::mpsc;
@@ -46,7 +46,7 @@ impl Room {
 
 impl Rooms {
     /// Adds a peer, sends it `joined` and tells everyone else `peer-joined`.
-    /// A host creates the room; viewers can only join an existing one.
+    /// A host creates the room; guests can only join an existing one.
     pub fn join(
         &mut self,
         room_id: RoomId,
@@ -61,14 +61,14 @@ impl Rooms {
         }
         match (role, self.rooms.get(&room_id)) {
             (Role::Host, Some(_)) => return Err(ErrorCode::RoomExists),
-            (Role::Viewer, None) => return Err(ErrorCode::RoomNotFound),
-            (Role::Viewer, Some(room))
+            (Role::Guest, None) => return Err(ErrorCode::RoomNotFound),
+            (Role::Guest, Some(room))
                 if room
                     .peers
                     .values()
-                    .filter(|p| p.role == Role::Viewer)
+                    .filter(|p| p.role == Role::Guest)
                     .count()
-                    >= MAX_VIEWERS =>
+                    >= MAX_GUESTS =>
             {
                 return Err(ErrorCode::RoomFull);
             }
@@ -150,13 +150,18 @@ impl Rooms {
         let room = self.rooms.get(room_id).ok_or(ErrorCode::RoomNotFound)?;
         match msg {
             ClientMessage::Join { .. } => Err(ErrorCode::AlreadyJoined),
-            ClientMessage::Offer { to, sdp } => room.send(to, ServerMessage::Offer { from, sdp }),
-            ClientMessage::Answer { to, sdp } => room.send(to, ServerMessage::Answer { from, sdp }),
+            ClientMessage::Offer { to, sdp, stream } => {
+                room.send(to, ServerMessage::Offer { from, sdp, stream })
+            }
+            ClientMessage::Answer { to, sdp, stream } => {
+                room.send(to, ServerMessage::Answer { from, sdp, stream })
+            }
             ClientMessage::Candidate {
                 to,
                 candidate,
                 sdp_mid,
                 sdp_m_line_index,
+                stream,
             } => room.send(
                 to,
                 ServerMessage::Candidate {
@@ -164,10 +169,18 @@ impl Rooms {
                     candidate,
                     sdp_mid,
                     sdp_m_line_index,
+                    stream,
                 },
             ),
+            ClientMessage::Watch { to, watching } => {
+                room.send(to, ServerMessage::Watch { from, watching })
+            }
             ClientMessage::Mute { muted } => {
                 room.broadcast(from, &ServerMessage::Mute { from, muted });
+                Ok(())
+            }
+            ClientMessage::Sharing { sharing } => {
+                room.broadcast(from, &ServerMessage::Sharing { from, sharing });
                 Ok(())
             }
         }
@@ -198,10 +211,10 @@ mod tests {
     }
 
     #[test]
-    fn viewer_cannot_create_room() {
+    fn guest_cannot_create_room() {
         let mut rooms = Rooms::default();
         assert_eq!(
-            join(&mut rooms, Role::Viewer, "Ana").0,
+            join(&mut rooms, Role::Guest, "Ana").0,
             Err(ErrorCode::RoomNotFound)
         );
     }
@@ -235,7 +248,7 @@ mod tests {
         let mut rooms = Rooms::default();
         let (host, mut host_rx) = join(&mut rooms, Role::Host, "Host");
         let host = host.unwrap();
-        let (ana, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let (ana, mut ana_rx) = join(&mut rooms, Role::Guest, "Ana");
         let ana = ana.unwrap();
 
         assert_eq!(
@@ -260,15 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn room_limits_viewers() {
+    fn room_limits_guests() {
         let mut rooms = Rooms::default();
         let _host = join(&mut rooms, Role::Host, "Host");
-        let viewers: Vec<_> = (0..MAX_VIEWERS)
-            .map(|i| join(&mut rooms, Role::Viewer, &format!("v{i}")))
+        let guests: Vec<_> = (0..MAX_GUESTS)
+            .map(|i| join(&mut rooms, Role::Guest, &format!("v{i}")))
             .collect();
-        assert!(viewers.iter().all(|(r, _)| r.is_ok()));
+        assert!(guests.iter().all(|(r, _)| r.is_ok()));
         assert_eq!(
-            join(&mut rooms, Role::Viewer, "late").0,
+            join(&mut rooms, Role::Guest, "late").0,
             Err(ErrorCode::RoomFull)
         );
     }
@@ -278,7 +291,7 @@ mod tests {
         let mut rooms = Rooms::default();
         let (host, mut host_rx) = join(&mut rooms, Role::Host, "Host");
         let host = host.unwrap();
-        let (ana, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let (ana, mut ana_rx) = join(&mut rooms, Role::Guest, "Ana");
         let ana = ana.unwrap();
         drain(&mut host_rx);
         drain(&mut ana_rx);
@@ -290,6 +303,7 @@ mod tests {
                 ClientMessage::Offer {
                     to: ana,
                     sdp: "v=0".into(),
+                    stream: Some(host),
                 },
             )
             .unwrap();
@@ -297,9 +311,39 @@ mod tests {
             drain(&mut ana_rx),
             vec![ServerMessage::Offer {
                 from: host,
-                sdp: "v=0".into()
+                sdp: "v=0".into(),
+                stream: Some(host),
             }]
         );
+
+        rooms
+            .relay(
+                &room(),
+                ana,
+                ClientMessage::Watch {
+                    to: host,
+                    watching: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            drain(&mut host_rx),
+            vec![ServerMessage::Watch {
+                from: ana,
+                watching: true
+            }]
+        );
+        rooms
+            .relay(&room(), host, ClientMessage::Sharing { sharing: true })
+            .unwrap();
+        assert_eq!(
+            drain(&mut ana_rx),
+            vec![ServerMessage::Sharing {
+                from: host,
+                sharing: true
+            }]
+        );
+        assert!(drain(&mut host_rx).is_empty());
 
         rooms
             .relay(&room(), ana, ClientMessage::Mute { muted: true })
@@ -319,7 +363,8 @@ mod tests {
                 ana,
                 ClientMessage::Answer {
                     to: PeerId(999),
-                    sdp: String::new()
+                    sdp: String::new(),
+                    stream: None,
                 }
             ),
             Err(ErrorCode::UnknownPeer)
@@ -327,10 +372,10 @@ mod tests {
     }
 
     #[test]
-    fn viewer_leaving_notifies_others() {
+    fn guest_leaving_notifies_others() {
         let mut rooms = Rooms::default();
         let (_, mut host_rx) = join(&mut rooms, Role::Host, "Host");
-        let (ana, _ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let (ana, _ana_rx) = join(&mut rooms, Role::Guest, "Ana");
         let ana = ana.unwrap();
         drain(&mut host_rx);
 
@@ -348,7 +393,7 @@ mod tests {
     fn host_leaving_closes_room() {
         let mut rooms = Rooms::default();
         let (host, _host_rx) = join(&mut rooms, Role::Host, "Host");
-        let (_, mut ana_rx) = join(&mut rooms, Role::Viewer, "Ana");
+        let (_, mut ana_rx) = join(&mut rooms, Role::Guest, "Ana");
         drain(&mut ana_rx);
 
         rooms.leave(&room(), host.unwrap());
@@ -359,7 +404,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            join(&mut rooms, Role::Viewer, "Bia").0,
+            join(&mut rooms, Role::Guest, "Bia").0,
             Err(ErrorCode::RoomNotFound)
         );
     }

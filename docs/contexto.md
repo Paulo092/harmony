@@ -5,9 +5,9 @@ O projeto se chamava TelaP2P até a v0.3.0 (renomeado em 2026-12-07); binários,
 Design doc completo (com diagrama, anterior à retirada do player web — este arquivo prevalece): https://claude.ai/artifact/46jPyWYEnrCDkwNTdi6ojJ
 
 ## O que é
-Harmony é um app desktop para Linux que transmite tela e áudio do sistema para até 4 espectadores, com chat de voz entre todos, direto entre os pares via WebRTC. Quem transmite e quem assiste usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
+Harmony é um app desktop para Linux que monta uma sala de até 5 pessoas, no estilo do Discord, mas direto entre os computadores via WebRTC: voz entre todos, chat de texto e qualquer pessoa pode transmitir a tela com o áudio do sistema, inclusive várias ao mesmo tempo. Todos usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
 
-Direção (decisão de 2026-12-08): o Harmony caminha para uma sala no estilo do Discord, mas P2P — até 5 pessoas iguais, com voz, chat de texto com imagens e arquivos, e qualquer uma pode transmitir a tela, inclusive várias ao mesmo tempo. Chega por etapas (v0.4–v0.6, ver Roadmap); até a v0.5 vale o modelo atual de um host e espectadores.
+Direção (decisão de 2026-12-08): sala de participantes iguais, chegando por etapas — chat de texto (v0.4), qualquer um transmite e várias transmissões (v0.5, feito), imagens e arquivos no chat (v0.6).
 
 Por que a voz é embutida: a voz recebida é tocada pelo próprio processo do Harmony, e o `audio-patchbay` sempre exclui o PID do Harmony. Assim a voz da chamada nunca entra no stream de áudio do sistema, sem o usuário configurar nada — com um app de voz separado (Discord, Mumble), ele teria de lembrar de excluí-lo.
 
@@ -17,44 +17,34 @@ No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o D
 ## Escopo da v1
 - Transmitir tela ou janela em Wayland (via portal) e X11 (portal ou XShm), até 1080p/30 fps (60 opcional), latência alvo < 300 ms.
 - Áudio: "Sem áudio", "Todo o sistema (exceto Harmony)" ou "Apps específicos". Estéreo, sem eco.
-- Chat de voz entre todos (host + até 4 espectadores): mudo, volume por pessoa, indicador de quem fala. A voz nunca entra no stream de áudio do sistema.
-- Um app só para os dois papéis (Transmitir / Entrar numa sala), aberto pelo esquema `harmony://`.
-- Salas por link de convite; até 5 pessoas (antes da v0.5: host + 4 espectadores); conexão sempre direta entre os computadores (sem relay TURN).
+- Chat de voz entre todos (até 5 pessoas): mudo, volume por pessoa, indicador de quem fala. A voz nunca entra no stream de áudio do sistema.
+- Um app só (Criar uma sala / Entrar numa sala), aberto pelo esquema `harmony://`.
+- Salas por link de convite; até 5 pessoas (quem abriu + 4); conexão sempre direta entre os computadores (sem relay TURN).
 - Chat de texto na sala (v0.4), com imagens e arquivos até 25 MB (v0.6), direto entre os computadores por canal de dados do WebRTC. Só recebe quem está na sala; nada é guardado (sem histórico, nem para quem entra depois).
 - Qualquer participante transmite a tela (v0.5); várias transmissões ao mesmo tempo; cada pessoa escolhe quais assistir (assistir é opcional e só então custa rede e CPU).
 - Fora do escopo: contas, gravação/histórico, mensagens para quem está fora da sala, mais de 5 pessoas por sala, player web/navegador, app para Windows/macOS, controle remoto.
 
 ## Arquitetura
 ```
-APP DE QUEM TRANSMITE (Linux)
-[Tela/janela] → Portal ScreenCast (fd + node id) ─┐
-                                                   ├→ Pipeline GStreamer → webrtcbin (1 por espectador)
-[Apps com som] → audio-patchbay (nó virtual, exclui PID do Harmony) ─┘
-[Microfone] → webrtcdsp → Opus voz  (mesma conexão, faixa própria, 2 sentidos)
-Vozes recebidas → nó de saída do próprio Harmony (fora do stream)
-
-        ══ SRTP P2P: vídeo + áudio do sistema →, voz ⇄ ══
-
-APP DO ESPECTADOR (Linux)
-webrtcbin → vah264dec → gtk4paintablesink (janela de vídeo)
-          → opusdec → pipewiresink (áudio da transmissão, volume próprio)
-[Microfone] → webrtcdsp → Opus voz; vozes recebidas → nó de saída do app
-
-Entre espectadores: conexões só de voz (malha).
-Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN público só para descobrir o IP público. Mídia nunca passa por servidor algum: sem conexão direta, não há conexão.
-```
-
-Arquitetura-alvo (v0.5–v0.6, decisão de 2026-12-08):
-```
 SALA = até 5 participantes iguais (quem criou a sala hospeda a sinalização + túnel)
 
-Malha permanente: cada par de participantes tem UMA conexão com
-  voz (faixa própria, como hoje) + canal de dados "chat" (texto; imagens/arquivos em pedaços)
+Malha permanente: cada par de participantes tem UMA conexão (pipeline "harmony-room")
+  [Microfone] → webrtcdsp → Opus voz (faixa própria, 2 sentidos)
+  + canal de dados "chat" (texto; imagens/arquivos em pedaços na v0.6)
+  Vozes recebidas → nó de saída do próprio Harmony (fora de qualquer transmissão)
 
 Transmissão (qualquer participante, várias ao mesmo tempo), estrela a partir de quem transmite:
-  captura → UM encoder H.264 + Opus do sistema → tee após o payloader → conexão de vídeo
+  [Tela/janela] → Portal ScreenCast (fd + node id) ─┐
+  [Apps com som] → audio-patchbay (nó virtual,      ├→ UM encoder H.264 + Opus do sistema
+                   exclui PID do Harmony) ──────────┘   → tee após o payloader → webrtcbin
   própria para cada pessoa que escolheu assistir (aberta e fechada sob demanda, sem
   renegociar a conexão da malha)
+
+Quem assiste (um pipeline "harmony-watch-<id>" por transmissão assistida):
+  webrtcbin → vah264dec → gtk4paintablesink (destaque ou miniatura)
+            → opusdec → volume → pipewiresink (áudio da transmissão, volume próprio)
+
+Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN público só para descobrir o IP público. Mídia nunca passa por servidor algum: sem conexão direta, não há conexão.
 ```
 
 ## Decisões técnicas (já tomadas — não reabrir sem motivo)
@@ -64,18 +54,18 @@ Transmissão (qualquer participante, várias ao mesmo tempo), estrela a partir d
 | Mídia/WebRTC | GStreamer 1.24+ via `gstreamer-rs`, elemento `webrtcbin`, envio e recepção |
 | Portal | crate `ashpd`; guardar `restore_token` |
 | Áudio | crate `pipewire` (libpipewire); nó `Audio/Source/Virtual` chamado `harmony-share`, 48 kHz, estéreo, F32 |
-| UI (host e espectador) | GTK4 + libadwaita via `gtk4-rs`; vídeo recebido com `gtk4paintablesink` (gst-plugins-rs), linkado no binário pelo crate `gst-plugin-gtk4` (não há pacote confirmado no Ubuntu 24.04). Base mínima: GTK 4.14 e libadwaita 1.5 (Ubuntu 24.04). Motivo: o app desenha o vídeo, e o sink entrega direto à janela, sem depender do WebRTC de uma webview (instável no WebKitGTK). Tauri foi descartado por isso |
+| UI | GTK4 + libadwaita via `gtk4-rs`; vídeo recebido com `gtk4paintablesink` (gst-plugins-rs), linkado no binário pelo crate `gst-plugin-gtk4` (não há pacote confirmado no Ubuntu 24.04). Base mínima: GTK 4.14 e libadwaita 1.5 (Ubuntu 24.04). Motivo: o app desenha o vídeo, e o sink entrega direto à janela, sem depender do WebRTC de uma webview (instável no WebKitGTK). Tauri foi descartado por isso |
 | Abertura por link | Esquema `harmony://<host>/s/<id>` registrado no `.desktop` (`MimeType=x-scheme-handler/harmony`): o mesmo endereço do convite com outro esquema, porque o endereço do túnel muda a cada sala e o app precisa saber onde ela está (decisão de 2026-12-07; antes era `harmony://sala/<id>`, sem servidor, ainda aceito). O app usa `wss://<host>/ws`, ou `ws://` quando o host é a própria máquina. Convite sempre em `https://<host>/s/<id>`: página estática que monta o link `harmony://` no navegador a partir do próprio endereço (atrás do túnel o servidor só vê `localhost`), redireciona para ele e mostra como instalar o app (não toca mídia) |
 | Sinalização | `axum` + WebSocket + `tokio`; serve também a página estática de convite |
 | TURN/STUN | Sem TURN: a mídia só trafega direto entre os computadores (decisão de 2026-12-07; custo: sem conexão quando os NATs dos dois lados são simétricos/restritivos). STUN público configurável (padrão `stun:stun.l.google.com:19302`). O suporte a TURN (credenciais REST, coturn) continua no código, desligado; só é ativado se essa decisão for revista |
-| Hospedagem da sinalização | Qualquer host com WebSocket. Sem conta: servidor na máquina do host exposto por Cloudflare Quick Tunnel (`cloudflared tunnel --url http://localhost:8080`, endereço muda a cada uso); o app sobe os dois sozinho ao transmitir e o host se conecta ao servidor local, não pelo túnel. O DNS de um endereço novo pode levar ~1 min para resolver (cache negativo do provedor), então o cliente tenta conectar por até 90 s. STUN padrão no servidor quando `HARMONY_STUN_URLS` não está definida. Com conta: plano grátis do Render (dorme após 15 min parado) |
+| Hospedagem da sinalização | Qualquer host com WebSocket. Sem conta: servidor na máquina do host exposto por Cloudflare Quick Tunnel (`cloudflared tunnel --url http://localhost:8080`, endereço muda a cada uso); o app sobe os dois sozinho ao criar a sala e o host se conecta ao servidor local, não pelo túnel. O DNS de um endereço novo pode levar ~1 min para resolver (cache negativo do provedor), então o cliente tenta conectar por até 90 s. STUN padrão no servidor quando `HARMONY_STUN_URLS` não está definida. Com conta: plano grátis do Render (dorme após 15 min parado) |
 | Vídeo | H.264 Constrained Baseline; encoders: `vah264enc` → `nvh264enc` → `x264enc tune=zerolatency speed-preset=veryfast`; 2,5–6 Mbps por transmissão, GOP 2 s, sem B-frames. Um encoder por transmissão, compartilhado por todos os espectadores (`tee` depois do payloader; decisão de 2026-12-08, antes era um encoder por espectador): o custo de quem transmite não cresce com o número de espectadores, e nenhum encoder é destruído no meio da transmissão (destruir uma sessão NVENC com outra ativa derrubava o app no driver NVIDIA 620.85). Custo: a mesma taxa para todos; um pedido de quadro-chave (PLI) de um espectador gera quadro-chave para todos. Um `valve` para o encoder quando ninguém assiste |
 | Recepção no app | Só H.264 e Opus, em cadeias fixas (sem `decodebin`); outro formato negociado é descartado. Decoders: `vah264dec` → `nvh264dec` → `avdec_h264`; `latency` do `webrtcbin` em 50–100 ms |
 | Áudio do sistema | Opus 48 kHz estéreo, 128 kbps, `audio-type=generic`, frame 20 ms, FEC ligado, DTX desligado; SDP com `stereo=1;sprop-stereo=1;maxaveragebitrate=128000` |
 | Processamento do áudio do sistema | AEC, supressão de ruído e AGC sempre DESLIGADOS |
 | Voz | Opus 48 kHz mono, 32 kbps, `audio-type=voice`, frame 20 ms, FEC e DTX ligados; faixa separada da do áudio do sistema no SDP |
 | Processamento da voz | `webrtcdsp` (AEC, ruído, AGC) com `webrtcechoprobe` na saída de voz |
-| Topologia | Até a v0.5: estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` por espectador, encoder compartilhado) + conexões só de voz entre espectadores (malha). Desde a v0.4, um canal de dados `chat` em cada uma dessas conexões. A partir da v0.5 (decisão de 2026-12-08): malha permanente entre todos com voz + canal de dados, e uma estrela por transmissão, só com quem escolheu assistir |
+| Topologia | Desde a v0.5 (decisão de 2026-12-08): malha permanente entre todos com voz + canal de dados `chat` (quem já estava na sala oferece a quem chega), e uma estrela por transmissão, só com quem escolheu assistir (quem transmite oferece). Antes (até a v0.4): estrela do host para vídeo/áudio/voz + malha só de voz entre espectadores |
 | Chat de texto e mídia | Canal de dados do WebRTC (SCTP sobre DTLS, plugin `sctp`) na conexão da malha, nunca pela sinalização (o chat continua se o servidor cair). Texto chega a todos os conectados; imagens e arquivos até 25 MB em pedaços, com prévia de imagem e salvamento só por clique (nunca abrir automaticamente). Sem histórico guardado |
 | Segurança | DTLS-SRTP (padrão WebRTC); id de sala aleatório de 128 bits |
 | Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1. AppImage antecipado para a v0.3.3 (decisão de 2026-12-07: quem assiste não precisa instalar nada): gerado num Ubuntu 24.04 (`packaging/appimage/`), exige glibc 2.39+; leva GStreamer só com os plugins usados, GTK4/libadwaita e `cloudflared`; usa do sistema glibc, drivers gráficos, `libva` e `libpipewire`; na primeira execução registra o `.desktop` e o `harmony://` em `~/.local/share` apontando para o arquivo |
@@ -105,18 +95,18 @@ Regras (modelo do endpoint `/link` do venmic):
 
 ## Chat de voz
 - Malha: cada participante tem uma conexão com cada outro. Com 5 pessoas, cada uma envia 4 fluxos de 32 kbps (~128 kbps de subida).
-- App (host e espectadores), microfone: `pipewiresrc` (source padrão ou escolhido) → `webrtcdsp` → `opusenc` (voz) → faixa de voz em cada `webrtcbin`.
+- App, microfone: `pipewiresrc` (source padrão ou escolhido) → `webrtcdsp` → `opusenc` (voz) → faixa de voz em cada `webrtcbin`.
 - App, vozes recebidas: `opusdec` por participante → `volume` (por pessoa) → `audiomixer` → `webrtcechoprobe` → `pipewiresink` com `media.role=Communication` e `harmony.stream=voice`.
 - Exclusão do stream: regra fixa por PID do Harmony no `audio-patchbay`; `harmony.stream=voice` é a segunda checagem. Voz nunca passa por `harmony-share`; áudio do sistema nunca passa pela faixa de voz.
 - Entrar sem microfone é permitido (só ouvir).
 - Controles: mudo (atalho global via portal `GlobalShortcuts` quando houver), volume por pessoa, indicador de quem fala calculado localmente pelo nível, estado de mudo enviado pela sinalização (`mute`).
-- Implementação (`crates/media/src/voice.rs`): faixa de voz com payload type 98 (o áudio do sistema usa 97), o que separa as duas na recepção. Quem oferece a conexão pede um pad `sendrecv` (ou um transceiver `recvonly`, sem microfone); quem responde marca o transceiver da linha de voz como `sendrecv` e pede o pad `sink_<mline>`. O microfone é misturado com silêncio, para a faixa ter dados mesmo sem microfone: o `webrtcbin` só negocia depois que todas as faixas têm caps. Os pipelines usam o relógio do sistema, porque o `pipewiresink` viraria o relógio e só anda quando há som. O estado de mudo é reenviado quando alguém entra (o servidor não guarda `mute`).
+- Implementação (`crates/media/src/voice.rs`): faixa de voz com payload type 98 (o áudio do sistema usa 97), o que separa as duas na recepção. Quem oferece a conexão pede um pad `sendrecv` (ou um transceiver `recvonly`, sem microfone); quem responde marca o transceiver da linha de voz como `sendrecv` e pede o pad `sink_<mline>`. Na oferta da malha, a faixa de voz vem antes do canal `chat` (m-line 0); com outra ordem, o `webrtcbin` não reconhece a voz que volta. Quem responde acha o transceiver pela propriedade `mlineindex`. O microfone é misturado com silêncio, para a faixa ter dados mesmo sem microfone: o `webrtcbin` só negocia depois que todas as faixas têm caps. Os pipelines usam o relógio do sistema, porque o `pipewiresink` viraria o relógio e só anda quando há som. O estado de mudo é reenviado quando alguém entra (o servidor não guarda `mute`).
 
 ## Chat de texto
-- Canal de dados `chat` (ordenado, confiável) em cada conexão que já existe: host↔espectador e espectador↔espectador. Quem oferece a conexão cria o canal antes da primeira oferta (com o `webrtcbin` em READY: em NULL ele recusa o canal), depois de ligar o tratador de `on-negotiation-needed`; quem responde o recebe por `on-data-channel`.
+- Canal de dados `chat` (ordenado, confiável) na conexão da malha entre cada par. Quem oferece a conexão cria o canal antes da primeira oferta (com o `webrtcbin` em READY: em NULL ele recusa o canal), depois de ligar o tratador de `on-negotiation-needed`; quem responde o recebe por `on-data-channel`.
 - Mensagem: JSON com campo `type`; por ora só `{"type":"text","text":"..."}`. Texto de 1 a 2000 caracteres, sem espaços nas pontas e sem caracteres de controle (exceto quebra de linha e tabulação); quem recebe valida de novo e descarta o que não passar. Tipos novos (imagem, arquivo na v0.6) entram em `crates/protocol/src/chat.rs`.
 - Cada participante manda a mensagem direto a todos com canal aberto; nada passa pelo servidor nem fica guardado. Quem entra depois não vê as mensagens anteriores. Se ninguém estava conectado, o app avisa que ninguém recebeu.
-- Implementação: `crates/media/src/chat.rs` (canais por par), `SessionControl::SendChat` e `ChatEvent` em `session.rs`; no app, `apps/desktop/src/chat_panel.rs` (painel lateral com `adw::OverlaySplitView`, texto sem marcação, contador de não lidas). No CLI, cada linha digitada é uma mensagem.
+- Implementação: `crates/media/src/chat.rs` (canais por par, abertos por `crates/media/src/mesh.rs`), `SessionControl::SendChat` e `ChatEvent` em `session.rs`; no app, `apps/desktop/src/chat_panel.rs` (painel lateral com `adw::OverlaySplitView`, texto sem marcação, contador de não lidas). No CLI, cada linha digitada é uma mensagem.
 
 ## Captura de vídeo
 1. Detectar sessão por `XDG_SESSION_TYPE`.
@@ -126,21 +116,29 @@ Regras (modelo do endpoint `/link` do venmic):
 5. Escalar para no máximo 1920×1080 e limitar fps antes do encoder.
 
 ## Protocolo de sinalização (JSON, campo `type`)
+Desde a v0.5 (decisão de 2026-12-08): sala de participantes iguais. `host` é só quem abriu a sala (e hospeda a sinalização e o túnel); `guest` é quem entrou pelo link. Os dois conversam, mandam mensagens e transmitem do mesmo jeito.
+
 | type | Direção | Campos |
 | --- | --- | --- |
-| `join` | cliente → servidor | `room`, `role` (`host`/`viewer`), `name` |
+| `join` | cliente → servidor | `room`, `role` (`host`/`guest`), `name` |
 | `joined` | servidor → cliente | `peerId`, `iceServers`, `peers` (`peerId`, `name`, `role`) |
 | `peer-joined` / `peer-left` | servidor → todos na sala | `peerId`, `name` |
-| `offer` | par → par (via servidor) | `to`, `sdp` |
-| `answer` | par → par | `to`, `sdp` |
-| `candidate` | ambos | `to`, `candidate`, `sdpMid`, `sdpMLineIndex` |
+| `offer` | par → par (via servidor) | `to`, `sdp`, `stream` (opcional) |
+| `answer` | par → par | `to`, `sdp`, `stream` (opcional) |
+| `candidate` | ambos | `to`, `candidate`, `sdpMid`, `sdpMLineIndex`, `stream` (opcional) |
 | `mute` | par → todos (via servidor) | `muted` (booleano) |
-| `room-closed` | servidor → viewers | `reason` |
+| `sharing` | par → todos (via servidor) | `sharing` (booleano): começou ou parou de transmitir |
+| `watch` | par → par (via servidor) | `to`, `watching` (booleano): quer (ou não quer mais) assistir à transmissão de `to` |
+| `room-closed` | servidor → guests | `reason` |
 | `error` | servidor → cliente | `code` (`invalid-message`, `invalid-name`, `not-joined`, `already-joined`, `room-not-found`, `room-exists`, `room-full`, `unknown-peer`), `message` |
 
-Regras: quem já estava na sala cria a oferta para quem chega (evita glare). Ao receber `peer-joined`, o host abre conexão com vídeo + áudio do sistema + voz; cada espectador já presente abre conexão só de voz com o recém-chegado. Trickle ICE; sala morre quando o host sai. O servidor entrega `offer`/`answer`/`candidate` trocando `to` por `from`, e `mute` com `from`. Só o host cria a sala (`join` com `role=host`); `peerId` é numérico, atribuído pelo servidor; `name` tem de 1 a 32 caracteres. Implementação de referência: `crates/protocol`.
+Duas conexões possíveis entre cada par:
+- **Malha** (sem `stream`): voz + canal de dados `chat`, entre todos. Quem já estava na sala cria a oferta para quem chega (evita glare).
+- **Transmissão** (`stream` = `peerId` de quem transmite): vídeo + áudio do sistema, só de ida. Quem quer assistir manda `watch` com `watching=true`, e quem transmite cria a oferta; `watching=false`, o fim da transmissão ou a falha do ICE a fecham. Duas pessoas podem assistir uma à outra ao mesmo tempo: o `stream` diz de qual transmissão é cada conexão.
 
-Ciclo de vida (decisão de 2026-12-07): a sinalização só é necessária para montar conexões. Depois que um par conecta, a queda do servidor não interrompe a mídia; só impede entradas novas. O fim de uma conexão é detectado pelo próprio ICE (`Failed`, ~30 s após o outro lado sumir sem aviso). O emissor encerra quando fica sem espectadores e sem sinalização. Reconexão (decisão de 2026-12-08): quando a conexão de um espectador com o host cai depois de ter aberto (troca de IP, Wi-Fi, roteador reiniciado, suspensão), o app do espectador sai da sala (fecha o WebSocket, para o servidor avisar `peer-left` na hora) e entra de novo pelo mesmo link, como um par novo, por até 2 min; mudo, volumes e a janela de vídeo continuam. Dados de uma sessão anterior não servem para reconectar sem sinalização: as portas abertas no NAT e as credenciais ICE valem só para aquela conexão. O convite `https://<host>/s/<id>` também indica o servidor: o app deriva `wss://<host>/ws` dele, então basta mandar um link.
+Regras: trickle ICE; sala morre quando o host sai. O servidor entrega `offer`/`answer`/`candidate`/`watch` trocando `to` por `from` (o `stream` passa igual), e `mute`/`sharing` com `from`. O servidor não guarda `mute` nem `sharing`: cada participante os reenvia quando alguém entra. Só o host cria a sala (`join` com `role=host`); até 4 guests; `peerId` é numérico, atribuído pelo servidor; `name` tem de 1 a 32 caracteres. Implementação de referência: `crates/protocol`.
+
+Ciclo de vida (decisão de 2026-12-07): a sinalização só é necessária para montar conexões. Depois que um par conecta, a queda do servidor não interrompe a mídia; só impede entradas novas. O fim de uma conexão é detectado pelo próprio ICE (`Failed`, ~30 s após o outro lado sumir sem aviso). Um participante encerra quando fica sem ninguém conectado e sem sinalização. Reconexão (decisão de 2026-12-08): quando a conexão da malha de um guest com o host cai depois de ter aberto (troca de IP, Wi-Fi, roteador reiniciado, suspensão), o app do guest sai da sala (fecha o WebSocket, para o servidor avisar `peer-left` na hora) e entra de novo pelo mesmo link, como um par novo, por até 2 min; mudo, volumes, a própria transmissão e as transmissões que assistia continuam (pede de novo cada uma que ainda estiver no ar). Uma transmissão assistida que cai sozinha é pedida de novo na hora, se quem transmite ainda anuncia `sharing`. Dados de uma sessão anterior não servem para reconectar sem sinalização: as portas abertas no NAT e as credenciais ICE valem só para aquela conexão. O convite `https://<host>/s/<id>` também indica o servidor: o app deriva `wss://<host>/ws` dele, então basta mandar um link.
 
 ## Estrutura do repositório
 ```
@@ -158,9 +156,9 @@ harmony/
 ```
 
 ## Interface (app GTK4)
-- Tela inicial: "Transmitir" e "Entrar numa sala". O app também abre direto pelo link `harmony://`.
-- Transmitir: seletor do portal → configuração (qualidade 720p30/1080p30/1080p60; áudio: nenhum / sistema / apps específicos com lista viva via `application.name` e `application.icon_name`) → transmissão ativa (miniatura, medidor de nível de áudio, espectadores com estado da conexão, taxa, volume de voz e indicador de quem fala, mudo do microfone, botão Parar).
-- Assistir: clicar no link (ou colar em "Entrar numa sala") → digitar nome e escolher microfone (ou só ouvir) → janela de vídeo ou tela cheia com volume da transmissão e barra de voz (mudo, volume por pessoa, quem fala).
+- Tela inicial: "Criar uma sala" e "Entrar numa sala" (nome e microfone, ou só ouvir). O app também abre direto pelo link `harmony://`.
+- Sala (`apps/desktop/src/room_page.rs`, igual para todos): no alto, Sair, "Transmitir" (diálogo com qualidade 720p/1080p e áudio: nenhum / sistema / apps específicos com lista viva via `application.name` e `application.icon_name`; depois o seletor do portal), mudo do microfone, pessoas (convite com "Copiar", volume por pessoa, quem fala), Chat e tela cheia. No centro, a transmissão em destaque; embaixo, um cartão por transmissão no ar (Assistir/Parar, Destacar, miniatura, volume do som) e o cartão da própria tela (quem assiste). Transmitindo, o botão vira um menu com o áudio ao vivo e "Parar de transmitir".
+- Faixa (`adw::Banner`) para estados da conexão: entrando, instável, reconectando, sala fora da internet.
 - Sem o app: a página `https` do link tenta abrir `harmony://` e mostra como instalar (Flathub/AppImage).
 - Erros visíveis: portal negado, PipeWire ausente (oferece fallback), conexão direta impossível (explica que a rede de um dos lados bloqueia P2P e sugere outra rede ou uma VPN como Tailscale), sala encerrada, microfone negado (entra só ouvindo), app não instalado (a página do convite mostra como instalar).
 
@@ -189,7 +187,7 @@ harmony/
 5. v0.3 — chat de voz: malha, `webrtcdsp`, saída de voz marcada e excluída do stream, mudo e volume por pessoa.
 6. v0.3.x — AppImage (v0.3.3, antecipado da v1.0); reconexão automática de quem assiste (v0.3.4); encoder compartilhado por transmissão (v0.3.5).
 7. v0.4 — chat de texto nas conexões que já existem (decisão de 2026-12-08: a topologia atual já liga todos a todos — host a cada espectador, espectadores entre si —, então o chat não precisa esperar a troca de papéis; custo: a conexão host↔espectador ainda carrega vídeo, e só deixa de carregar na v0.5).
-8. v0.5 — sala de participantes iguais: protocolo sem papéis fixos de host/viewer (exceto quem hospeda a sinalização), malha permanente com voz + chat, e transmissão separada da malha; qualquer participante transmite; várias transmissões ao mesmo tempo; escolher quais assistir (uma em destaque).
+8. v0.5 (feito) — sala de participantes iguais: protocolo sem papéis fixos de host/viewer (exceto quem hospeda a sinalização), malha permanente com voz + chat, e transmissão separada da malha; qualquer participante transmite; várias transmissões ao mesmo tempo; escolher quais assistir (uma em destaque).
 9. v0.6 — imagens (com prévia) e arquivos até 25 MB no chat.
 10. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas de até 5 pessoas, Flatpak (o AppImage veio antes, na v0.3.3; o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
 11. Depois da v1.0 — sala fixa sem link novo a cada vez (ponto de encontro estável); histórico local opcional.

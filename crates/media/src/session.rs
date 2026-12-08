@@ -1,15 +1,17 @@
-//! Session loops shared by the command-line tools and the desktop app: join
-//! the room, drive the pipeline from signaling and ICE events, and report
-//! progress as events.
+//! The room session shared by the command-line tools and the desktop app:
+//! join (or open) the room, keep the mesh with everyone (voice + chat),
+//! share our screen and watch other people's on demand, and report it all
+//! as [`RoomEvent`]s. The caller drives it with [`SessionControl`]s.
 //!
-//! Voice chat runs inside both sessions: they take [`SessionControl`] commands
-//! (mute, volumes) and report [`VoiceEvent`]s (who is speaking, who muted).
+//! Everyone is equal in the room; the host is only who opened it (and runs
+//! its signaling server), and the room ends when the host leaves.
 //!
 //! The signaling server is only needed to set connections up. Once a peer is
-//! connected, losing it changes nothing for the media; a session ends when
-//! the direct connection itself ends (ICE `Failed`, ~30 s after the other
-//! side vanishes) or when asked to stop.
+//! connected, losing it changes nothing for the media. A guest whose
+//! connection with the host drops joins the room again (see
+//! [`RECONNECT_WINDOW`]).
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -18,19 +20,20 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use gst::prelude::*;
 use gstreamer as gst;
-use harmony_protocol::client::{self, ClientError};
+use harmony_protocol::client::{self, ClientError, SignalingSender};
 use harmony_protocol::{
-    ChatMessage, ClientMessage, ErrorCode, PeerId, PeerInfo as RoomPeer, Role, RoomId, RoomIdError,
-    ServerMessage, signaling_url_from_invite,
+    ChatMessage, ClientMessage, ErrorCode, PeerId, PeerInfo, Role, RoomId, RoomIdError,
+    ServerMessage, invite_from_link, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until};
 
 use crate::chat::ChatIncoming;
 use crate::ice::WebrtcIce;
-use crate::receiver::{Receiver, ReceiverConfig};
-use crate::sender::{Sender, SenderConfig};
-use crate::voice::{Speaker, SpeakingTracker};
+use crate::mesh::Mesh;
+use crate::receiver::{DEFAULT_LATENCY_MS, Receiver, ReceiverConfig};
+use crate::sender::{Sender, SenderConfig, SenderLink};
+use crate::voice::{Microphone, Speaker, SpeakingTracker};
 use crate::{MediaError, PeerEvent, PeerLink};
 
 /// Signaling server used when nothing else says where it is.
@@ -46,7 +49,7 @@ pub enum SessionError {
     Link(#[from] RoomIdError),
     #[error("the signaling server refused: {code}")]
     Refused { code: ErrorCode, message: String },
-    #[error("the signaling connection closed before the transmission started")]
+    #[error("the signaling connection closed before the room was ready")]
     SignalingClosed,
     #[error("the room has no host")]
     NoHost,
@@ -56,20 +59,170 @@ pub enum SessionError {
     Pipeline(String),
 }
 
-// --------------------------------------------------------------- voice ----
+// ------------------------------------------------------------- session ----
 
-/// Commands from the user while a session runs.
-#[derive(Debug, Clone, PartialEq)]
+/// How to get into the room.
+#[derive(Debug, Clone)]
+pub enum RoomEntry {
+    /// Opens a new room on our own signaling server.
+    Create {
+        /// Signaling WebSocket URL we connect to.
+        server: String,
+        /// Base URL of the shareable `https://<host>/s/<id>` invite.
+        public_url: String,
+    },
+    /// Joins through an invite.
+    Join {
+        /// `https://<host>/s/<id>`, `harmony://<host>/s/<id>` or a bare id.
+        link: String,
+        /// Explicit signaling URL; see [`signaling_url_for`] for the default.
+        server: Option<String>,
+    },
+}
+
+pub struct RoomSession {
+    pub entry: RoomEntry,
+    pub name: String,
+    pub microphone: Microphone,
+}
+
+/// Our screen, ready to share: the pipeline settings and whatever must stay
+/// alive while it runs (capture session, PipeWire node…). `keep_alive` is
+/// dropped right after the pipeline stops.
+pub struct Sharing {
+    pub config: SenderConfig,
+    pub keep_alive: Box<dyn Any + Send>,
+}
+
+/// Commands from the user while the session runs.
 pub enum SessionControl {
     /// Own microphone.
     SetMuted(bool),
     /// Someone's voice volume, 0.0–2.0 (1.0 is unchanged).
-    SetVolume { peer: PeerId, volume: f64 },
-    /// Viewer only: the transmission's audio, 0.0–2.0.
-    SetTransmissionVolume(f64),
+    SetVolume {
+        peer: PeerId,
+        volume: f64,
+    },
     /// Sends a chat message to everyone in the room.
     SendChat(String),
+    /// Starts sharing our screen (replacing what we shared before).
+    StartSharing(Box<Sharing>),
+    StopSharing,
+    /// Watches `peer`'s transmission (now, or as soon as they share), with
+    /// the video on `sink` (`None`: a window of its own).
+    Watch {
+        peer: PeerId,
+        sink: Option<gst::Element>,
+    },
+    Unwatch(PeerId),
+    /// The audio of `peer`'s transmission, 0.0–2.0.
+    SetTransmissionVolume {
+        peer: PeerId,
+        volume: f64,
+    },
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomEvent {
+    /// In the room (again, after [`RoomEvent::Reconnecting`]). `invite` is
+    /// the link anyone in the room can pass on, when known.
+    Joined {
+        me: PeerId,
+        host: PeerId,
+        invite: Option<String>,
+    },
+    /// Someone is in the room: just `arrived`, or already there when we
+    /// (re)joined.
+    PeerJoined {
+        peer: PeerId,
+        name: String,
+        arrived: bool,
+    },
+    PeerLeft {
+        peer: PeerId,
+    },
+    /// The direct (mesh) connection with someone opened.
+    PeerConnected {
+        peer: PeerId,
+    },
+    /// Temporarily unreachable; ICE may still recover.
+    PeerInterrupted {
+        peer: PeerId,
+    },
+    /// The direct connection with someone never opened: a network on one
+    /// side blocks P2P (no TURN relay to fall back on). Followed by
+    /// [`RoomEvent::PeerLeft`].
+    PeerUnreachable {
+        peer: PeerId,
+    },
+    /// Someone started or stopped sharing their screen.
+    Sharing {
+        peer: PeerId,
+        sharing: bool,
+    },
+    /// Our own transmission started or ended; `error` says why it ended
+    /// when it was not asked to (for the user, pt-BR).
+    OwnSharing {
+        sharing: bool,
+        error: Option<String>,
+    },
+    /// Someone started or stopped watching our transmission.
+    Watcher {
+        peer: PeerId,
+        watching: bool,
+    },
+    /// A transmission we asked to watch.
+    Watch {
+        peer: PeerId,
+        state: WatchState,
+    },
+    /// Connections already open go on; nobody new can join or start
+    /// watching.
+    SignalingLost,
+    /// The connection to the host dropped; joining the room again.
+    /// `Joined` follows when it works.
+    Reconnecting,
+    Voice(VoiceEvent),
+    Chat(ChatEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchState {
+    Connecting,
+    Playing,
+    /// Temporarily unreachable; ICE may still recover.
+    Interrupted,
+    Ended(WatchEnd),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// The sharer stopped sharing or left.
+    Stopped,
+    /// The direct connection never opened.
+    Unreachable,
+    /// The pipeline failed.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomEnd {
+    Stopped,
+    /// The host ended the room (`room-closed`).
+    Closed {
+        reason: String,
+    },
+    /// The direct connection to the host is gone (and, if it had opened,
+    /// did not come back within [`RECONNECT_WINDOW`]).
+    ConnectionLost,
+    /// The direct connection to the host never opened: a network on one
+    /// side blocks P2P (no TURN relay to fall back on).
+    Unreachable,
+    /// Host only: nobody left and no signaling server to bring anyone.
+    Alone,
+}
+
+// ---------------------------------------------------------------- chat ----
 
 /// The room's text chat, as seen by this participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +300,8 @@ fn received(incoming: ChatIncoming) -> ChatEvent {
     }
 }
 
+// --------------------------------------------------------------- voice ----
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceEvent {
     /// Started or stopped speaking (measured locally from the audio level).
@@ -155,272 +310,9 @@ pub enum VoiceEvent {
     Muted { peer: PeerId, muted: bool },
 }
 
-/// Voice state shared by both session loops.
-struct VoiceState {
-    muted: bool,
-    speaking: SpeakingTracker,
-}
+// ----------------------------------------------------------- reconnect ----
 
-impl VoiceState {
-    fn new() -> Self {
-        Self {
-            muted: false,
-            speaking: SpeakingTracker::default(),
-        }
-    }
-
-    /// Tells a newcomer (and, harmlessly, everyone else) that we are muted;
-    /// `mute` messages are not replayed by the server.
-    fn greet(&self, signaling: &client::SignalingSender) {
-        if self.muted {
-            signaling.send(ClientMessage::Mute { muted: true });
-        }
-    }
-}
-
-// ---------------------------------------------------------------- host ----
-
-pub struct HostSession {
-    /// Signaling WebSocket URL the host itself connects to.
-    pub server: String,
-    /// Base URL of the shareable `https://<host>/s/<id>` invite.
-    pub public_url: String,
-    pub name: String,
-    pub sender: SenderConfig,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostEvent {
-    /// The room exists; `invite` is the link to send to viewers.
-    RoomReady {
-        invite: String,
-    },
-    ViewerJoined {
-        peer: PeerId,
-        name: String,
-    },
-    ViewerConnected {
-        peer: PeerId,
-    },
-    /// Temporarily unreachable; ICE may still recover.
-    ViewerInterrupted {
-        peer: PeerId,
-    },
-    ViewerLeft {
-        peer: PeerId,
-    },
-    /// The direct connection to this viewer never opened: a network on one
-    /// side blocks P2P (no TURN relay to fall back on). Followed by
-    /// [`HostEvent::ViewerLeft`].
-    ViewerUnreachable {
-        peer: PeerId,
-    },
-    /// Connected viewers keep watching; nobody new can join.
-    SignalingLost,
-    Voice(VoiceEvent),
-    Chat(ChatEvent),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostEnd {
-    Stopped,
-    /// No viewers left and no signaling server to bring new ones.
-    Alone,
-    EndOfStream,
-}
-
-/// Creates a room and shares the screen with every viewer that joins, until
-/// `stop` resolves or the session cannot go on.
-pub async fn run_host(
-    session: HostSession,
-    events: UnboundedSender<HostEvent>,
-    mut controls: UnboundedReceiver<SessionControl>,
-    stop: impl Future<Output = ()>,
-) -> Result<HostEnd, SessionError> {
-    let emit = |event| {
-        let _ = events.send(event);
-    };
-    let (signaling, mut incoming) = client::connect(&session.server).await?;
-    let room = RoomId::random()?;
-    signaling.send(ClientMessage::Join {
-        room: room.clone(),
-        role: Role::Host,
-        name: session.name.clone(),
-    });
-
-    let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
-    let (chat_tx, mut chat) = unbounded_channel::<ChatIncoming>();
-    let mut sender = Sender::new(session.sender, signaling.clone(), peers_tx, chat_tx)?;
-    sender.start()?;
-    let mut bus = sender
-        .pipeline()
-        .bus()
-        .ok_or_else(|| SessionError::Pipeline("pipeline has no bus".into()))?
-        .stream();
-    tokio::pin!(stop);
-
-    let mut joined = false;
-    let mut signaling_up = true;
-    let mut voice = VoiceState::new();
-    // Viewers whose direct connection opened at least once.
-    let mut reached: HashSet<PeerId> = HashSet::new();
-    let end = loop {
-        tokio::select! {
-            Some(control) = controls.recv() => match control {
-                SessionControl::SetMuted(muted) => {
-                    voice.muted = muted;
-                    sender.set_muted(muted);
-                    signaling.send(ClientMessage::Mute { muted });
-                }
-                SessionControl::SetVolume { peer, volume } => sender.set_volume(peer, volume),
-                SessionControl::SetTransmissionVolume(_) => {}
-                SessionControl::SendChat(text) => {
-                    emit(HostEvent::Chat(send_chat(&text, |m| sender.send_chat(m))));
-                }
-            },
-            Some(incoming) = chat.recv() => emit(HostEvent::Chat(received(incoming))),
-            msg = incoming.recv(), if signaling_up => match msg {
-                None if joined && sender.viewer_count() > 0 => {
-                    signaling_up = false;
-                    tracing::warn!("signaling server gone; current viewers keep watching, nobody new can join");
-                    emit(HostEvent::SignalingLost);
-                }
-                None => break Err(SessionError::SignalingClosed),
-                Some(ServerMessage::Joined { ice_servers, .. }) => {
-                    joined = true;
-                    sender.set_ice_servers(&ice_servers);
-                    emit(HostEvent::RoomReady { invite: room.invite_url(&session.public_url) });
-                }
-                Some(ServerMessage::Error { code, message }) if !joined => {
-                    break Err(SessionError::Refused { code, message });
-                }
-                Some(ServerMessage::Error { code, message }) => {
-                    tracing::warn!(?code, "server error: {message}");
-                }
-                Some(ServerMessage::Mute { from, muted }) => {
-                    emit(HostEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
-                }
-                Some(other) => {
-                    match &other {
-                        ServerMessage::PeerJoined { peer_id, name } => {
-                            emit(HostEvent::ViewerJoined {
-                                peer: *peer_id,
-                                name: name.clone(),
-                            });
-                            voice.greet(&signaling);
-                        }
-                        ServerMessage::PeerLeft { peer_id, .. } => {
-                            voice.speaking.forget(*peer_id);
-                            emit(HostEvent::ViewerLeft { peer: *peer_id });
-                        }
-                        _ => {}
-                    }
-                    if let Err(err) = sender.handle(&other) {
-                        tracing::warn!("{err}");
-                    }
-                }
-            },
-            Some(PeerEvent { peer, link }) = peers.recv() => match link {
-                PeerLink::Connected => {
-                    // ICE reports both `connected` and `completed`.
-                    if reached.insert(peer) {
-                        sender.request_keyframe();
-                    }
-                    emit(HostEvent::ViewerConnected { peer });
-                }
-                PeerLink::Disconnected => {
-                    tracing::warn!(%peer, "viewer connection interrupted; waiting for it to recover");
-                    emit(HostEvent::ViewerInterrupted { peer });
-                }
-                PeerLink::Failed => {
-                    if reached.remove(&peer) {
-                        tracing::info!(%peer, "viewer connection lost");
-                    } else {
-                        tracing::warn!(%peer, "no direct connection to the viewer was possible");
-                        emit(HostEvent::ViewerUnreachable { peer });
-                    }
-                    emit(HostEvent::ViewerLeft { peer });
-                    if !signaling_up && sender.viewer_count() <= 1 {
-                        // Last viewer: stopping the whole pipeline below tears
-                        // it down; an async removal would race with the exit.
-                        break Ok(HostEnd::Alone);
-                    }
-                    voice.speaking.forget(peer);
-                    sender.remove_viewer(peer);
-                }
-            },
-            Some(msg) = bus.next() => match bus_outcome(&msg) {
-                BusOutcome::Continue => {
-                    if let Some((who, speaking)) = voice.speaking.update(&msg) {
-                        emit(HostEvent::Voice(VoiceEvent::Speaking { who, speaking }));
-                    }
-                }
-                BusOutcome::Eos => break Ok(HostEnd::EndOfStream),
-                BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
-            },
-            () = &mut stop => break Ok(HostEnd::Stopped),
-        }
-    };
-
-    tracing::info!(viewers = sender.viewer_count(), "stopping");
-    sender.stop();
-    end
-}
-
-// -------------------------------------------------------------- viewer ----
-
-pub struct ViewerSession {
-    /// `harmony://sala/<id>`, `https://<host>/s/<id>` or a bare room id.
-    pub link: String,
-    /// Explicit signaling URL; see [`signaling_url_for`] for the default.
-    pub server: Option<String>,
-    pub name: String,
-    pub receiver: ReceiverConfig,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ViewerEvent {
-    Joined {
-        host: PeerId,
-        host_name: String,
-    },
-    Connected,
-    /// Temporarily unreachable; ICE may still recover.
-    Interrupted,
-    /// The transmission continues over the direct connection.
-    SignalingLost,
-    /// The connection to the host dropped; joining the room again. `Joined`
-    /// and `Connected` follow when it works.
-    Reconnecting,
-    /// Another viewer is in the room (already there, or just arrived).
-    PeerJoined {
-        peer: PeerId,
-        name: String,
-    },
-    PeerLeft {
-        peer: PeerId,
-    },
-    Voice(VoiceEvent),
-    Chat(ChatEvent),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ViewerEnd {
-    Stopped,
-    /// The host ended the room (`room-closed`).
-    RoomClosed {
-        reason: String,
-    },
-    /// The direct connection to the host is gone (and, if it had opened,
-    /// did not come back within [`RECONNECT_WINDOW`]).
-    ConnectionLost,
-    /// The direct connection to the host never opened: a network on one
-    /// side blocks P2P (no TURN relay to fall back on).
-    Unreachable,
-    EndOfStream,
-}
-
-/// Signaling server for a viewer: the explicit `server`, else the one implied
+/// Signaling server for a guest: the explicit `server`, else the one implied
 /// by an `https` invite, else `$HARMONY_SIGNALING_URL`, else the local default.
 pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
     server
@@ -430,8 +322,9 @@ pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_SIGNALING_URL.into())
 }
 
-/// How long a viewer keeps trying to get back into the room after the direct
-/// connection drops (network change, router restart…), counted from the drop.
+/// How long a guest keeps trying to get back into the room after the direct
+/// connection to the host drops (network change, router restart…), counted
+/// from the drop.
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
 /// Pauses between attempts to get back in.
 const RECONNECT_PAUSES: [Duration; 3] = [
@@ -443,78 +336,11 @@ const RECONNECT_PAUSES: [Duration; 3] = [
 /// ICE takes to declare the connection failed.
 const INTERRUPTION_LIMIT: Duration = Duration::from_secs(10);
 
-/// Joins the room in `session.link` and plays the host's screen and audio
-/// until `stop` resolves or the transmission ends.
-///
-/// Once connected, a dropped connection is not the end: the viewer joins the
-/// room again (new offer, new addresses, so a changed IP is fine) for up to
-/// [`RECONNECT_WINDOW`], reporting [`ViewerEvent::Reconnecting`]. The video
-/// sink, mute state and volumes carry over.
-pub async fn run_viewer(
-    session: ViewerSession,
-    events: UnboundedSender<ViewerEvent>,
-    mut controls: UnboundedReceiver<SessionControl>,
-    stop: impl Future<Output = ()>,
-) -> Result<ViewerEnd, SessionError> {
-    let room = RoomId::from_link(&session.link)?;
-    let server = signaling_url_for(&session.link, session.server.as_deref());
-    tracing::info!(%server, "signaling server");
-    tokio::pin!(stop);
-
-    let mut viewer = Viewer {
-        events,
-        voice: VoiceState::new(),
-        transmission_volume: None,
-        volumes: HashMap::new(),
-        known: HashSet::new(),
-    };
-    // When the connection dropped, while trying to get back in.
-    let mut dropped_at: Option<Instant> = None;
-    let mut pauses = RECONNECT_PAUSES.iter().copied();
-    loop {
-        let attempt = viewer
-            .attempt(&session, &room, &server, &mut controls, stop.as_mut())
-            .await;
-        if attempt.connected {
-            dropped_at = None;
-            pauses = RECONNECT_PAUSES.iter().copied();
-        }
-        let ever_connected = attempt.connected || dropped_at.is_some();
-        if !(ever_connected && worth_retrying(&attempt.result)) {
-            return attempt.result;
-        }
-        let dropped = *dropped_at.get_or_insert_with(Instant::now);
-        if dropped.elapsed() >= RECONNECT_WINDOW {
-            tracing::warn!("could not get back into the room");
-            return match attempt.result {
-                Ok(ViewerEnd::Unreachable) => Ok(ViewerEnd::Unreachable),
-                _ => Ok(ViewerEnd::ConnectionLost),
-            };
-        }
-        match &attempt.result {
-            Ok(end) => tracing::warn!(?end, "connection to the host dropped; joining again"),
-            Err(err) => tracing::warn!("could not get back into the room yet: {err}"),
-        }
-        viewer.emit(ViewerEvent::Reconnecting);
-        for who in viewer.voice.speaking.quiet_all() {
-            viewer.emit(ViewerEvent::Voice(VoiceEvent::Speaking {
-                who,
-                speaking: false,
-            }));
-        }
-        let pause = pauses.next().unwrap_or(RECONNECT_PAUSES[2]);
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
-            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
-        }
-    }
-}
-
-/// Whether a session that had connected before should try to join again
-/// after ending this way.
-fn worth_retrying(result: &Result<ViewerEnd, SessionError>) -> bool {
+/// Whether a guest that had connected before should try to join again after
+/// a stay ended this way.
+fn worth_retrying(result: &Result<RoomEnd, SessionError>) -> bool {
     match result {
-        Ok(end) => matches!(end, ViewerEnd::ConnectionLost | ViewerEnd::Unreachable),
+        Ok(end) => matches!(end, RoomEnd::ConnectionLost | RoomEnd::Unreachable),
         // The network or the tunnel is not back yet; or our old self still
         // holds a place in a full room until the server notices it is gone.
         Err(err) => matches!(
@@ -529,259 +355,876 @@ fn worth_retrying(result: &Result<ViewerEnd, SessionError>) -> bool {
     }
 }
 
-/// What a viewer keeps between attempts.
-struct Viewer {
-    events: UnboundedSender<ViewerEvent>,
-    voice: VoiceState,
-    transmission_volume: Option<f64>,
+// ----------------------------------------------------------------- run ----
+
+/// Where the room is, worked out once from the entry.
+struct Place {
+    room: RoomId,
+    server: String,
+    role: Role,
+    /// Known up front for a guest; for the host, once the room exists.
+    invite: Option<String>,
+    public_url: Option<String>,
+}
+
+impl Place {
+    fn new(entry: &RoomEntry) -> Result<Self, SessionError> {
+        Ok(match entry {
+            RoomEntry::Create { server, public_url } => Self {
+                room: RoomId::random()?,
+                server: server.clone(),
+                role: Role::Host,
+                invite: None,
+                public_url: Some(public_url.clone()),
+            },
+            RoomEntry::Join { link, server } => Self {
+                room: RoomId::from_link(link)?,
+                server: signaling_url_for(link, server.as_deref()),
+                role: Role::Guest,
+                invite: invite_from_link(link),
+                public_url: None,
+            },
+        })
+    }
+}
+
+/// Runs the room until `stop` resolves or the room ends for us.
+///
+/// A guest whose connection with the host dropped after opening joins again
+/// (new offer, new addresses, so a changed IP is fine) for up to
+/// [`RECONNECT_WINDOW`], reporting [`RoomEvent::Reconnecting`]. Mute, volumes,
+/// our own transmission and the transmissions we watch carry over.
+pub async fn run_room(
+    session: RoomSession,
+    events: UnboundedSender<RoomEvent>,
+    mut controls: UnboundedReceiver<SessionControl>,
+    stop: impl Future<Output = ()>,
+) -> Result<RoomEnd, SessionError> {
+    let place = Place::new(&session.entry)?;
+    tracing::info!(server = %place.server, "signaling server");
+    tokio::pin!(stop);
+
+    let (bus_tx, mut bus_rx) = unbounded_channel();
+    let mut room = Room::new(events, bus_tx);
+    // When the connection dropped, while trying to get back in.
+    let mut dropped_at: Option<Instant> = None;
+    let mut pauses = RECONNECT_PAUSES.iter().copied();
+    let end = loop {
+        let mut connected = false;
+        let result = room
+            .stay(
+                &session,
+                &place,
+                &mut controls,
+                &mut bus_rx,
+                stop.as_mut(),
+                &mut connected,
+            )
+            .await;
+        if connected {
+            dropped_at = None;
+            pauses = RECONNECT_PAUSES.iter().copied();
+        }
+        let ever_connected = connected || dropped_at.is_some();
+        if place.role == Role::Host || !(ever_connected && worth_retrying(&result)) {
+            break result;
+        }
+        let dropped = *dropped_at.get_or_insert_with(Instant::now);
+        if dropped.elapsed() >= RECONNECT_WINDOW {
+            tracing::warn!("could not get back into the room");
+            break match result {
+                Ok(RoomEnd::Unreachable) => Ok(RoomEnd::Unreachable),
+                _ => Ok(RoomEnd::ConnectionLost),
+            };
+        }
+        match &result {
+            Ok(end) => tracing::warn!(?end, "connection to the host dropped; joining again"),
+            Err(err) => tracing::warn!("could not get back into the room yet: {err}"),
+        }
+        room.emit(RoomEvent::Reconnecting);
+        for who in room.speaking.quiet_all() {
+            room.emit(RoomEvent::Voice(VoiceEvent::Speaking {
+                who,
+                speaking: false,
+            }));
+        }
+        let pause = pauses.next().unwrap_or(RECONNECT_PAUSES[2]);
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = stop.as_mut() => break Ok(RoomEnd::Stopped),
+        }
+    };
+    room.stop_sharing(None);
+    end
+}
+
+/// Which pipeline a bus message comes from; the tag that comes with it
+/// tells a pipeline apart from an earlier one of the same kind (messages
+/// may still be queued).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Mesh,
+    Sharing,
+    Watch(PeerId),
+}
+
+type BusMessage = (Origin, u64, gst::Message);
+
+/// Forwards a pipeline's bus messages until dropped.
+struct BusTask(tokio::task::JoinHandle<()>);
+
+impl Drop for BusTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn forward_bus(
+    pipeline: &gst::Pipeline,
+    origin: Origin,
+    tag: u64,
+    to: &UnboundedSender<BusMessage>,
+) -> Result<BusTask, SessionError> {
+    let mut bus = pipeline
+        .bus()
+        .ok_or_else(|| SessionError::Pipeline("pipeline has no bus".into()))?
+        .stream();
+    let to = to.clone();
+    Ok(BusTask(tokio::spawn(async move {
+        while let Some(msg) = bus.next().await {
+            if to.send((origin, tag, msg)).is_err() {
+                break;
+            }
+        }
+    })))
+}
+
+/// Our own transmission.
+struct Own {
+    sender: Sender,
+    keep_alive: Box<dyn Any + Send>,
+    tag: u64,
+    _bus: BusTask,
+    /// Watchers whose connection opened (each gets a key frame once).
+    reached: HashSet<PeerId>,
+}
+
+/// A transmission we want to watch.
+struct Wish {
+    sink: Option<gst::Element>,
+    volume: f64,
+}
+
+/// A transmission we are watching.
+struct Watching {
+    receiver: Receiver,
+    tag: u64,
+    _bus: BusTask,
+    opened: bool,
+}
+
+/// What lasts across reconnects.
+struct Room {
+    events: UnboundedSender<RoomEvent>,
+    bus: UnboundedSender<BusMessage>,
+    next_tag: u64,
+    muted: bool,
+    speaking: SpeakingTracker,
     volumes: HashMap<PeerId, f64>,
-    /// Everyone reported to the caller as in the room (host included).
+    /// Everyone reported to the caller as in the room.
     known: HashSet<PeerId>,
+    own: Option<Own>,
+    wishes: HashMap<PeerId, Wish>,
 }
 
-struct Attempt {
-    result: Result<ViewerEnd, SessionError>,
-    /// The direct connection to the host opened during this attempt.
-    connected: bool,
+/// One stay in the room, between joining and leaving (or dropping out).
+struct Stay {
+    me: PeerId,
+    host: PeerId,
+    role: Role,
+    ice: WebrtcIce,
+    signaling: SignalingSender,
+    peer_events: UnboundedSender<PeerEvent>,
+    mesh: Mesh,
+    mesh_tag: u64,
+    /// Mesh connections that opened.
+    reached: HashSet<PeerId>,
+    /// Who is sharing right now.
+    sharers: HashSet<PeerId>,
+    watching: HashMap<PeerId, Watching>,
 }
 
-impl Viewer {
-    fn emit(&self, event: ViewerEvent) {
+impl Room {
+    fn new(events: UnboundedSender<RoomEvent>, bus: UnboundedSender<BusMessage>) -> Self {
+        Self {
+            events,
+            bus,
+            next_tag: 0,
+            muted: false,
+            speaking: SpeakingTracker::default(),
+            volumes: HashMap::new(),
+            known: HashSet::new(),
+            own: None,
+            wishes: HashMap::new(),
+        }
+    }
+
+    fn emit(&self, event: RoomEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn tag(&mut self) -> u64 {
+        self.next_tag += 1;
+        self.next_tag
     }
 
     /// Reports who is in the room after (re)joining: newcomers join, the
     /// ones gone while we were away leave.
-    fn sync_people(&mut self, host: PeerId, host_name: &str, peers: &[RoomPeer]) {
-        self.emit(ViewerEvent::Joined {
-            host,
-            host_name: host_name.to_owned(),
-        });
+    fn sync_people(&mut self, peers: &[PeerInfo]) {
         let present: HashSet<PeerId> = peers.iter().map(|p| p.peer_id).collect();
         for gone in self.known.difference(&present).copied().collect::<Vec<_>>() {
             self.known.remove(&gone);
-            self.emit(ViewerEvent::PeerLeft { peer: gone });
+            self.emit(RoomEvent::PeerLeft { peer: gone });
         }
-        self.known.insert(host);
-        for other in peers.iter().filter(|p| p.role == Role::Viewer) {
+        for other in peers {
             if self.known.insert(other.peer_id) {
-                self.emit(ViewerEvent::PeerJoined {
+                self.emit(RoomEvent::PeerJoined {
                     peer: other.peer_id,
                     name: other.name.clone(),
+                    arrived: false,
                 });
             }
         }
     }
 
-    fn left(&mut self, peer: PeerId) {
-        self.voice.speaking.forget(peer);
-        if self.known.remove(&peer) {
-            self.emit(ViewerEvent::PeerLeft { peer });
-        }
+    /// Ends our transmission; `error` (for the user) when it failed.
+    fn stop_sharing(&mut self, error: Option<String>) {
+        let Some(own) = self.own.take() else {
+            return;
+        };
+        own.sender.stop();
+        // The capture goes only after the pipeline that reads it.
+        drop(own.sender);
+        drop(own.keep_alive);
+        self.emit(RoomEvent::OwnSharing {
+            sharing: false,
+            error,
+        });
     }
 
-    /// One stay in the room: join, watch, and end when the connection does.
-    async fn attempt<S: Future<Output = ()>>(
+    async fn stay<S: Future<Output = ()>>(
         &mut self,
-        session: &ViewerSession,
-        room: &RoomId,
-        server: &str,
+        session: &RoomSession,
+        place: &Place,
         controls: &mut UnboundedReceiver<SessionControl>,
-        mut stop: Pin<&mut S>,
-    ) -> Attempt {
-        let mut connected = false;
-        let result = self
-            .watch(
-                session,
-                room,
-                server,
-                controls,
-                stop.as_mut(),
-                &mut connected,
-            )
-            .await;
-        Attempt { result, connected }
-    }
-
-    async fn watch<S: Future<Output = ()>>(
-        &mut self,
-        session: &ViewerSession,
-        room: &RoomId,
-        server: &str,
-        controls: &mut UnboundedReceiver<SessionControl>,
+        bus: &mut UnboundedReceiver<BusMessage>,
         mut stop: Pin<&mut S>,
         connected: &mut bool,
-    ) -> Result<ViewerEnd, SessionError> {
+    ) -> Result<RoomEnd, SessionError> {
         let (signaling, mut incoming) = tokio::select! {
-            result = client::connect(server) => result?,
-            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
+            result = client::connect(&place.server) => result?,
+            () = stop.as_mut() => return Ok(RoomEnd::Stopped),
         };
         signaling.send(ClientMessage::Join {
-            room: room.clone(),
-            role: Role::Viewer,
+            room: place.room.clone(),
+            role: place.role,
             name: session.name.clone(),
         });
-
         let joined = tokio::select! {
             msg = incoming.recv() => msg,
-            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
+            () = stop.as_mut() => return Ok(RoomEnd::Stopped),
         };
-        let (host, ice_servers) = match joined {
+        let (me, peers, ice_servers) = match joined {
             Some(ServerMessage::Joined {
-                peers, ice_servers, ..
-            }) => {
-                let host = peers
-                    .iter()
-                    .find(|p| p.role == Role::Host)
-                    .ok_or(SessionError::NoHost)?;
-                tracing::info!(host = %host.name, "joined room");
-                let (host_id, host_name) = (host.peer_id, host.name.clone());
-                self.sync_people(host_id, &host_name, &peers);
-                (host_id, ice_servers)
-            }
+                peer_id,
+                peers,
+                ice_servers,
+            }) => (peer_id, peers, ice_servers),
             Some(ServerMessage::Error { code, message }) => {
                 return Err(SessionError::Refused { code, message });
             }
             None => return Err(SessionError::SignalingClosed),
             Some(_) => return Err(SessionError::UnexpectedReply),
         };
+        let host = match place.role {
+            Role::Host => me,
+            Role::Guest => {
+                peers
+                    .iter()
+                    .find(|p| p.role == Role::Host)
+                    .ok_or(SessionError::NoHost)?
+                    .peer_id
+            }
+        };
+        let invite = place.invite.clone().or_else(|| {
+            place
+                .public_url
+                .as_deref()
+                .map(|base| place.room.invite_url(base))
+        });
+        tracing::info!(%me, %host, people = peers.len(), "in the room");
+        self.emit(RoomEvent::Joined { me, host, invite });
+        self.sync_people(&peers);
 
-        let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
+        let ice = WebrtcIce::from_servers(&ice_servers);
+        let (peer_tx, mut peer_rx) = unbounded_channel::<PeerEvent>();
         let (chat_tx, mut chat) = unbounded_channel::<ChatIncoming>();
-        let mut receiver = Receiver::new(
-            host,
-            &WebrtcIce::from_servers(&ice_servers),
-            &session.receiver,
+        let mesh = Mesh::new(
+            &session.microphone,
+            &ice,
             signaling.clone(),
-            peers_tx,
+            peer_tx.clone(),
             chat_tx,
         )?;
-        // Choices made before (or during an earlier attempt) carry over.
-        receiver.set_muted(self.voice.muted);
-        if let Some(volume) = self.transmission_volume {
-            receiver.set_transmission_volume(volume);
-        }
+        // Choices made before (or during an earlier stay) carry over.
+        mesh.set_muted(self.muted);
         for (peer, volume) in &self.volumes {
-            receiver.set_volume(*peer, *volume);
+            mesh.set_volume(*peer, *volume);
         }
-        self.voice.greet(&signaling);
-        if let Err(err) = receiver.start() {
-            receiver.stop();
-            return Err(err.into());
+        mesh.start()?;
+        let mesh_tag = self.tag();
+        let _mesh_bus = forward_bus(mesh.pipeline(), Origin::Mesh, mesh_tag, &self.bus)?;
+        if let Some(own) = &mut self.own {
+            own.sender.relink(SenderLink {
+                me,
+                ice: ice.clone(),
+                signaling: signaling.clone(),
+                events: peer_tx.clone(),
+            });
+            own.reached.clear();
         }
-        let mut bus = receiver
-            .pipeline()
-            .bus()
-            .ok_or_else(|| SessionError::Pipeline("pipeline has no bus".into()))?
-            .stream();
+        let mut stay = Stay {
+            me,
+            host,
+            role: place.role,
+            ice,
+            signaling,
+            peer_events: peer_tx,
+            mesh,
+            mesh_tag,
+            reached: HashSet::new(),
+            sharers: HashSet::new(),
+            watching: HashMap::new(),
+        };
+        self.greet(&stay);
 
         let mut signaling_up = true;
-        // Connected right now (`connected`: at any point of this attempt).
-        let mut link_up = false;
+        // Guest: the connection with the host is up right now (`connected`:
+        // at any point of this stay).
+        let mut host_up = false;
         let mut interrupted_at: Option<Instant> = None;
         let end = loop {
             let give_up_at = interrupted_at.map(|at| at + INTERRUPTION_LIMIT);
             tokio::select! {
-                Some(control) = controls.recv() => match control {
-                    SessionControl::SetMuted(muted) => {
-                        self.voice.muted = muted;
-                        receiver.set_muted(muted);
-                        signaling.send(ClientMessage::Mute { muted });
-                    }
-                    SessionControl::SetVolume { peer, volume } => {
-                        self.volumes.insert(peer, volume);
-                        receiver.set_volume(peer, volume);
-                    }
-                    SessionControl::SetTransmissionVolume(volume) => {
-                        self.transmission_volume = Some(volume);
-                        receiver.set_transmission_volume(volume);
-                    }
-                    SessionControl::SendChat(text) => {
-                        self.emit(ViewerEvent::Chat(send_chat(&text, |m| receiver.send_chat(m))));
-                    }
-                },
-                Some(incoming) = chat.recv() => self.emit(ViewerEvent::Chat(received(incoming))),
+                Some(control) = controls.recv() => self.control(&mut stay, control),
+                Some(incoming) = chat.recv() => self.emit(RoomEvent::Chat(received(incoming))),
                 msg = incoming.recv(), if signaling_up => match msg {
-                    None if *connected => {
+                    None => {
+                        let keep_going = match stay.role {
+                            Role::Host => !stay.mesh.is_empty(),
+                            Role::Guest => *connected,
+                        };
+                        if !keep_going {
+                            break Err(SessionError::SignalingClosed);
+                        }
                         signaling_up = false;
-                        tracing::warn!("signaling server gone; the transmission continues (direct connection)");
-                        self.emit(ViewerEvent::SignalingLost);
+                        tracing::warn!("signaling server gone; open connections go on, nobody new can join");
+                        self.emit(RoomEvent::SignalingLost);
                     }
-                    None => break Err(SessionError::SignalingClosed),
-                    Some(ServerMessage::RoomClosed { reason }) => break Ok(ViewerEnd::RoomClosed { reason }),
-                    Some(ServerMessage::Error { code, message }) => {
-                        tracing::warn!(?code, "server error: {message}");
-                    }
-                    Some(ServerMessage::Mute { from, muted }) => {
-                        self.emit(ViewerEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
-                    }
-                    Some(other) => {
-                        match &other {
-                            ServerMessage::PeerJoined { peer_id, name } => {
-                                if self.known.insert(*peer_id) {
-                                    self.emit(ViewerEvent::PeerJoined { peer: *peer_id, name: name.clone() });
-                                }
-                                self.voice.greet(&signaling);
-                            }
-                            ServerMessage::PeerLeft { peer_id, .. } => self.left(*peer_id),
-                            _ => {}
-                        }
-                        if let Err(err) = receiver.handle(&other) {
-                            tracing::warn!("{err}");
-                        }
-                    }
+                    Some(ServerMessage::RoomClosed { reason }) => break Ok(RoomEnd::Closed { reason }),
+                    Some(msg) => self.message(&mut stay, msg),
                 },
-                Some(PeerEvent { peer, link }) = peers.recv() => match link {
-                    // Voice-only connections to other viewers.
-                    _ if peer != host => {
-                        if link == PeerLink::Failed {
-                            tracing::info!(%peer, "voice connection with a viewer lost");
-                            receiver.remove_voice_peer(peer);
-                            self.left(peer);
+                Some(PeerEvent { peer, stream, link }) = peer_rx.recv() => match stream {
+                    None if stay.role == Role::Guest && peer == stay.host => match link {
+                        // ICE reports both `connected` and `completed`.
+                        PeerLink::Connected if !host_up => {
+                            *connected = true;
+                            host_up = true;
+                            interrupted_at = None;
+                            stay.reached.insert(peer);
+                            self.emit(RoomEvent::PeerConnected { peer });
                         }
-                    }
-                    // ICE reports both `connected` and `completed`.
-                    PeerLink::Connected if !link_up => {
-                        *connected = true;
-                        link_up = true;
-                        interrupted_at = None;
-                        self.emit(ViewerEvent::Connected);
-                    }
-                    PeerLink::Connected => {}
-                    PeerLink::Disconnected => {
-                        link_up = false;
-                        interrupted_at.get_or_insert_with(Instant::now);
-                        tracing::warn!("connection to the host interrupted; waiting for it to recover");
-                        self.emit(ViewerEvent::Interrupted);
-                    }
-                    PeerLink::Failed if *connected => break Ok(ViewerEnd::ConnectionLost),
-                    PeerLink::Failed => {
-                        tracing::warn!("no direct connection to the host was possible");
-                        break Ok(ViewerEnd::Unreachable);
-                    }
+                        PeerLink::Connected => {}
+                        PeerLink::Disconnected => {
+                            host_up = false;
+                            interrupted_at.get_or_insert_with(Instant::now);
+                            tracing::warn!("connection to the host interrupted; waiting for it to recover");
+                            self.emit(RoomEvent::PeerInterrupted { peer });
+                        }
+                        PeerLink::Failed if *connected => break Ok(RoomEnd::ConnectionLost),
+                        PeerLink::Failed => {
+                            tracing::warn!("no direct connection to the host was possible");
+                            break Ok(RoomEnd::Unreachable);
+                        }
+                    },
+                    None => match link {
+                        PeerLink::Connected => {
+                            if stay.reached.insert(peer) {
+                                self.emit(RoomEvent::PeerConnected { peer });
+                            }
+                        }
+                        PeerLink::Disconnected => self.emit(RoomEvent::PeerInterrupted { peer }),
+                        PeerLink::Failed => {
+                            if stay.reached.remove(&peer) {
+                                tracing::info!(%peer, "connection lost");
+                            } else {
+                                tracing::warn!(%peer, "no direct connection was possible");
+                                self.emit(RoomEvent::PeerUnreachable { peer });
+                            }
+                            if stay.role == Role::Host && !signaling_up && stay.mesh.len() <= 1 {
+                                // Last one: stopping the whole pipeline below
+                                // tears it down; an async removal would race
+                                // with the exit.
+                                self.left(&mut stay, peer);
+                                break Ok(RoomEnd::Alone);
+                            }
+                            stay.mesh.remove(peer);
+                            self.left(&mut stay, peer);
+                        }
+                    },
+                    Some(sharer) if sharer == stay.me => self.watcher_link(peer, link),
+                    Some(sharer) => self.watch_link(&mut stay, sharer, link),
                 },
                 () = sleep_until(give_up_at.unwrap_or_else(Instant::now)), if give_up_at.is_some() => {
                     tracing::warn!("connection to the host interrupted for too long");
-                    break Ok(ViewerEnd::ConnectionLost);
+                    break Ok(RoomEnd::ConnectionLost);
                 }
-                Some(msg) = bus.next() => match bus_outcome(&msg) {
-                    BusOutcome::Continue => {
-                        if let Some((who, speaking)) = self.voice.speaking.update(&msg) {
-                            self.emit(ViewerEvent::Voice(VoiceEvent::Speaking { who, speaking }));
-                        }
+                Some((origin, tag, msg)) = bus.recv() => {
+                    if let Some(end) = self.bus_message(&mut stay, origin, tag, &msg) {
+                        break end;
                     }
-                    BusOutcome::Eos => break Ok(ViewerEnd::EndOfStream),
-                    BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
-                },
-                () = stop.as_mut() => break Ok(ViewerEnd::Stopped),
+                }
+                () = stop.as_mut() => break Ok(RoomEnd::Stopped),
             }
         };
 
-        receiver.stop();
+        // The transmissions we watch resume after a reconnect (the wishes
+        // stay); their pipelines belong to this stay.
+        for (sharer, watching) in stay.watching.drain() {
+            watching.receiver.stop();
+            self.emit(RoomEvent::Watch {
+                peer: sharer,
+                state: WatchState::Connecting,
+            });
+        }
+        if let Some(own) = &mut self.own {
+            own.sender.drop_watchers();
+        }
+        stay.mesh.stop();
         // Leave the room now: otherwise our old self lingers there while we
         // join again.
-        signaling.close();
+        stay.signaling.close();
         end
+    }
+
+    /// Tells everyone (newcomers, after a `peer-joined`) what the server does
+    /// not keep: that we are muted, that we are sharing.
+    fn greet(&self, stay: &Stay) {
+        if self.muted {
+            stay.signaling.send(ClientMessage::Mute { muted: true });
+        }
+        if self.own.is_some() {
+            stay.signaling
+                .send(ClientMessage::Sharing { sharing: true });
+        }
+    }
+
+    fn control(&mut self, stay: &mut Stay, control: SessionControl) {
+        match control {
+            SessionControl::SetMuted(muted) => {
+                self.muted = muted;
+                stay.mesh.set_muted(muted);
+                stay.signaling.send(ClientMessage::Mute { muted });
+            }
+            SessionControl::SetVolume { peer, volume } => {
+                self.volumes.insert(peer, volume);
+                stay.mesh.set_volume(peer, volume);
+            }
+            SessionControl::SendChat(text) => {
+                let event = send_chat(&text, |m| stay.mesh.send_chat(m));
+                self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::StartSharing(sharing) => self.start_sharing(stay, *sharing),
+            SessionControl::StopSharing => {
+                if self.own.is_some() {
+                    self.stop_sharing(None);
+                    stay.signaling
+                        .send(ClientMessage::Sharing { sharing: false });
+                }
+            }
+            SessionControl::Watch { peer, sink } => {
+                let volume = self.wishes.get(&peer).map_or(1.0, |w| w.volume);
+                self.wishes.insert(peer, Wish { sink, volume });
+                if stay.sharers.contains(&peer) && !stay.watching.contains_key(&peer) {
+                    self.start_watching(stay, peer);
+                }
+            }
+            SessionControl::Unwatch(peer) => {
+                self.wishes.remove(&peer);
+                if let Some(watching) = stay.watching.remove(&peer) {
+                    watching.receiver.stop();
+                    stay.signaling.send(ClientMessage::Watch {
+                        to: peer,
+                        watching: false,
+                    });
+                }
+            }
+            SessionControl::SetTransmissionVolume { peer, volume } => {
+                if let Some(wish) = self.wishes.get_mut(&peer) {
+                    wish.volume = volume;
+                }
+                if let Some(watching) = stay.watching.get(&peer) {
+                    watching.receiver.set_volume(volume);
+                }
+            }
+        }
+    }
+
+    fn start_sharing(&mut self, stay: &Stay, sharing: Sharing) {
+        // One transmission at a time: a new one replaces the old.
+        self.stop_sharing(None);
+        let link = SenderLink {
+            me: stay.me,
+            ice: stay.ice.clone(),
+            signaling: stay.signaling.clone(),
+            events: stay.peer_events.clone(),
+        };
+        let tag = self.tag();
+        let started = Sender::new(&sharing.config, link)
+            .map_err(SessionError::from)
+            .and_then(|sender| {
+                sender.start()?;
+                let bus = forward_bus(sender.pipeline(), Origin::Sharing, tag, &self.bus)?;
+                Ok((sender, bus))
+            });
+        let (sender, bus) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                tracing::error!("cannot share the screen: {err}");
+                self.emit(RoomEvent::OwnSharing {
+                    sharing: false,
+                    error: Some(format!("A transmissão não começou: {err}")),
+                });
+                return;
+            }
+        };
+        tracing::info!("sharing the screen");
+        self.own = Some(Own {
+            sender,
+            keep_alive: sharing.keep_alive,
+            tag,
+            _bus: bus,
+            reached: HashSet::new(),
+        });
+        stay.signaling
+            .send(ClientMessage::Sharing { sharing: true });
+        self.emit(RoomEvent::OwnSharing {
+            sharing: true,
+            error: None,
+        });
+    }
+
+    fn start_watching(&mut self, stay: &mut Stay, peer: PeerId) {
+        let Some(wish) = self.wishes.get(&peer) else {
+            return;
+        };
+        let config = ReceiverConfig {
+            latency_ms: DEFAULT_LATENCY_MS,
+            video_sink: wish.sink.clone(),
+            volume: wish.volume,
+        };
+        let tag = self.tag();
+        let started = Receiver::new(
+            peer,
+            &stay.ice,
+            &config,
+            stay.signaling.clone(),
+            stay.peer_events.clone(),
+        )
+        .map_err(SessionError::from)
+        .and_then(|receiver| {
+            receiver.start()?;
+            let bus = forward_bus(receiver.pipeline(), Origin::Watch(peer), tag, &self.bus)?;
+            Ok((receiver, bus))
+        });
+        match started {
+            Ok((receiver, bus)) => {
+                stay.watching.insert(
+                    peer,
+                    Watching {
+                        receiver,
+                        tag,
+                        _bus: bus,
+                        opened: false,
+                    },
+                );
+                stay.signaling.send(ClientMessage::Watch {
+                    to: peer,
+                    watching: true,
+                });
+                self.emit(RoomEvent::Watch {
+                    peer,
+                    state: WatchState::Connecting,
+                });
+            }
+            Err(err) => {
+                tracing::error!(%peer, "cannot watch: {err}");
+                self.wishes.remove(&peer);
+                self.emit(RoomEvent::Watch {
+                    peer,
+                    state: WatchState::Ended(WatchEnd::Failed),
+                });
+            }
+        }
+    }
+
+    /// Stops watching `peer` for good (the wish goes too).
+    fn end_watching(&mut self, stay: &mut Stay, peer: PeerId, why: WatchEnd) {
+        let Some(watching) = stay.watching.remove(&peer) else {
+            self.wishes.remove(&peer);
+            return;
+        };
+        watching.receiver.stop();
+        self.wishes.remove(&peer);
+        if why != WatchEnd::Stopped {
+            // Let the sharer free the connection now, not in ~30 s.
+            stay.signaling.send(ClientMessage::Watch {
+                to: peer,
+                watching: false,
+            });
+        }
+        self.emit(RoomEvent::Watch {
+            peer,
+            state: WatchState::Ended(why),
+        });
+    }
+
+    /// Someone is gone: their connections, their transmission, our
+    /// transmission to them.
+    fn left(&mut self, stay: &mut Stay, peer: PeerId) {
+        self.speaking.forget(peer);
+        stay.reached.remove(&peer);
+        if stay.sharers.remove(&peer) {
+            self.emit(RoomEvent::Sharing {
+                peer,
+                sharing: false,
+            });
+        }
+        self.end_watching(stay, peer, WatchEnd::Stopped);
+        self.lose_watcher(peer);
+        if self.known.remove(&peer) {
+            self.emit(RoomEvent::PeerLeft { peer });
+        }
+    }
+
+    /// `peer` no longer watches our transmission.
+    fn lose_watcher(&mut self, peer: PeerId) {
+        let Some(own) = &mut self.own else {
+            return;
+        };
+        if own.sender.is_watched_by(peer) {
+            own.sender.remove_watcher(peer);
+            own.reached.remove(&peer);
+            self.emit(RoomEvent::Watcher {
+                peer,
+                watching: false,
+            });
+        }
+    }
+
+    fn message(&mut self, stay: &mut Stay, msg: ServerMessage) {
+        let result = match &msg {
+            ServerMessage::Error { code, message } => {
+                tracing::warn!(?code, "server error: {message}");
+                Ok(())
+            }
+            ServerMessage::Mute { from, muted } => {
+                self.emit(RoomEvent::Voice(VoiceEvent::Muted {
+                    peer: *from,
+                    muted: *muted,
+                }));
+                Ok(())
+            }
+            ServerMessage::Sharing { from, sharing } => {
+                let changed = if *sharing {
+                    stay.sharers.insert(*from)
+                } else {
+                    stay.sharers.remove(from)
+                };
+                if changed {
+                    self.emit(RoomEvent::Sharing {
+                        peer: *from,
+                        sharing: *sharing,
+                    });
+                }
+                if *sharing {
+                    if self.wishes.contains_key(from) && !stay.watching.contains_key(from) {
+                        self.start_watching(stay, *from);
+                    }
+                } else if stay.watching.contains_key(from) {
+                    self.end_watching(stay, *from, WatchEnd::Stopped);
+                }
+                Ok(())
+            }
+            ServerMessage::Watch { from, watching } => match &mut self.own {
+                Some(own) if *watching => {
+                    let added = own.sender.add_watcher(*from);
+                    if added.is_ok() {
+                        self.emit(RoomEvent::Watcher {
+                            peer: *from,
+                            watching: true,
+                        });
+                    }
+                    added
+                }
+                Some(_) => {
+                    self.lose_watcher(*from);
+                    Ok(())
+                }
+                // Not sharing (any more); they learn it from `sharing`.
+                None => Ok(()),
+            },
+            ServerMessage::PeerJoined { peer_id, name } => {
+                if self.known.insert(*peer_id) {
+                    self.emit(RoomEvent::PeerJoined {
+                        peer: *peer_id,
+                        name: name.clone(),
+                        arrived: true,
+                    });
+                }
+                self.greet(stay);
+                stay.mesh.handle(&msg)
+            }
+            ServerMessage::PeerLeft { peer_id, .. } => {
+                let peer = *peer_id;
+                stay.mesh.remove(peer);
+                self.left(stay, peer);
+                Ok(())
+            }
+            ServerMessage::Offer { stream, .. }
+            | ServerMessage::Answer { stream, .. }
+            | ServerMessage::Candidate { stream, .. } => match *stream {
+                None => stay.mesh.handle(&msg),
+                Some(sharer) if sharer == stay.me => match &mut self.own {
+                    Some(own) => own.sender.handle(&msg),
+                    None => Ok(()),
+                },
+                Some(sharer) => match stay.watching.get_mut(&sharer) {
+                    Some(watching) => watching.receiver.handle(&msg),
+                    None => Ok(()),
+                },
+            },
+            _ => Ok(()),
+        };
+        if let Err(err) = result {
+            tracing::warn!("{err}");
+        }
+    }
+
+    /// The connection carrying our transmission to `peer`.
+    fn watcher_link(&mut self, peer: PeerId, link: PeerLink) {
+        match link {
+            PeerLink::Connected => {
+                // ICE reports both `connected` and `completed`.
+                if let Some(own) = &mut self.own
+                    && own.reached.insert(peer)
+                {
+                    own.sender.request_keyframe();
+                }
+            }
+            PeerLink::Disconnected => {}
+            PeerLink::Failed => {
+                tracing::info!(%peer, "connection to a watcher lost");
+                self.lose_watcher(peer);
+            }
+        }
+    }
+
+    /// The connection carrying `sharer`'s transmission to us.
+    fn watch_link(&mut self, stay: &mut Stay, sharer: PeerId, link: PeerLink) {
+        let Some(watching) = stay.watching.get_mut(&sharer) else {
+            return;
+        };
+        let state = match link {
+            PeerLink::Connected if watching.opened => return,
+            PeerLink::Connected => {
+                watching.opened = true;
+                WatchState::Playing
+            }
+            PeerLink::Disconnected => WatchState::Interrupted,
+            // Had worked: keep wanting it. Ask again now if they still
+            // share; otherwise when they announce it again (after one of us
+            // rejoins the room, say).
+            PeerLink::Failed if watching.opened => {
+                tracing::info!(%sharer, "transmission dropped; asking for it again");
+                if let Some(watching) = stay.watching.remove(&sharer) {
+                    watching.receiver.stop();
+                }
+                if stay.sharers.contains(&sharer) {
+                    self.start_watching(stay, sharer);
+                } else {
+                    self.emit(RoomEvent::Watch {
+                        peer: sharer,
+                        state: WatchState::Connecting,
+                    });
+                }
+                return;
+            }
+            PeerLink::Failed => {
+                self.end_watching(stay, sharer, WatchEnd::Unreachable);
+                return;
+            }
+        };
+        self.emit(RoomEvent::Watch {
+            peer: sharer,
+            state,
+        });
+    }
+
+    /// Returns how the stay ends, if this message ends it.
+    fn bus_message(
+        &mut self,
+        stay: &mut Stay,
+        origin: Origin,
+        tag: u64,
+        msg: &gst::Message,
+    ) -> Option<Result<RoomEnd, SessionError>> {
+        let outcome = bus_outcome(msg);
+        match origin {
+            Origin::Mesh if tag == stay.mesh_tag => match outcome {
+                BusOutcome::Continue => {
+                    if let Some((who, speaking)) = self.speaking.update(msg) {
+                        self.emit(RoomEvent::Voice(VoiceEvent::Speaking { who, speaking }));
+                    }
+                    None
+                }
+                BusOutcome::Eos => Some(Err(SessionError::Pipeline(
+                    "the voice pipeline ended".into(),
+                ))),
+                BusOutcome::Error(err) => Some(Err(SessionError::Pipeline(err))),
+            },
+            Origin::Sharing if self.own.as_ref().is_some_and(|own| own.tag == tag) => {
+                let error = match outcome {
+                    BusOutcome::Continue => return None,
+                    BusOutcome::Eos => "A captura da tela terminou.".to_owned(),
+                    BusOutcome::Error(err) => format!("A transmissão parou com um erro: {err}"),
+                };
+                self.stop_sharing(Some(error));
+                stay.signaling
+                    .send(ClientMessage::Sharing { sharing: false });
+                None
+            }
+            Origin::Watch(peer)
+                if stay.watching.get(&peer).is_some_and(|w| w.tag == tag)
+                    && !matches!(outcome, BusOutcome::Continue) =>
+            {
+                tracing::warn!(%peer, "the transmission's pipeline stopped");
+                self.end_watching(stay, peer, WatchEnd::Failed);
+                None
+            }
+            // From a pipeline already gone.
+            _ => None,
+        }
     }
 }
 
@@ -817,7 +1260,7 @@ mod tests {
     const ID: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn viewer_signaling_url_precedence() {
+    fn guest_signaling_url_precedence() {
         let invite = format!("https://abc.trycloudflare.com/s/{ID}");
         assert_eq!(signaling_url_for(&invite, Some("ws://x/ws")), "ws://x/ws");
         assert_eq!(
@@ -828,29 +1271,21 @@ mod tests {
 
     #[test]
     fn retries_only_what_a_reconnect_can_fix() {
-        assert!(worth_retrying(&Ok(ViewerEnd::ConnectionLost)));
-        assert!(worth_retrying(&Ok(ViewerEnd::Unreachable)));
+        assert!(worth_retrying(&Ok(RoomEnd::ConnectionLost)));
+        assert!(worth_retrying(&Ok(RoomEnd::Unreachable)));
         assert!(worth_retrying(&Err(SessionError::SignalingClosed)));
         assert!(worth_retrying(&Err(SessionError::Refused {
             code: ErrorCode::RoomFull,
             message: String::new(),
         })));
-        assert!(!worth_retrying(&Ok(ViewerEnd::Stopped)));
-        assert!(!worth_retrying(&Ok(ViewerEnd::RoomClosed {
+        assert!(!worth_retrying(&Ok(RoomEnd::Stopped)));
+        assert!(!worth_retrying(&Ok(RoomEnd::Closed {
             reason: String::new()
         })));
         assert!(!worth_retrying(&Err(SessionError::Refused {
             code: ErrorCode::RoomNotFound,
             message: String::new(),
         })));
-    }
-
-    fn person(id: u64, name: &str, role: Role) -> RoomPeer {
-        RoomPeer {
-            peer_id: PeerId(id),
-            name: name.into(),
-            role,
-        }
     }
 
     #[test]
@@ -900,39 +1335,35 @@ mod tests {
         );
     }
 
+    fn person(id: u64, name: &str, role: Role) -> PeerInfo {
+        PeerInfo {
+            peer_id: PeerId(id),
+            name: name.into(),
+            role,
+        }
+    }
+
     #[test]
     fn rejoining_reports_only_the_changes() {
         let (events, mut rx) = unbounded_channel();
-        let mut viewer = Viewer {
-            events,
-            voice: VoiceState::new(),
-            transmission_volume: None,
-            volumes: HashMap::new(),
-            known: HashSet::new(),
-        };
+        let (bus, _bus_rx) = unbounded_channel();
+        let mut room = Room::new(events, bus);
         let host = person(1, "Host", Role::Host);
-        viewer.sync_people(
-            PeerId(1),
-            "Host",
-            &[host.clone(), person(2, "Ana", Role::Viewer)],
-        );
+        room.sync_people(&[host.clone(), person(2, "Ana", Role::Guest)]);
         let first: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(first.len(), 2, "{first:?}");
 
         // Back after a drop (with a new id of our own): Ana left, Bia came.
-        viewer.sync_people(PeerId(1), "Host", &[host, person(3, "Bia", Role::Viewer)]);
+        room.sync_people(&[host, person(3, "Bia", Role::Guest)]);
         let again: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(
             again,
             vec![
-                ViewerEvent::Joined {
-                    host: PeerId(1),
-                    host_name: "Host".into()
-                },
-                ViewerEvent::PeerLeft { peer: PeerId(2) },
-                ViewerEvent::PeerJoined {
+                RoomEvent::PeerLeft { peer: PeerId(2) },
+                RoomEvent::PeerJoined {
                     peer: PeerId(3),
-                    name: "Bia".into()
+                    name: "Bia".into(),
+                    arrived: false,
                 },
             ]
         );

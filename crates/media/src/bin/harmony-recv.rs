@@ -1,38 +1,35 @@
-//! v0.1 proof of concept: join a room and play the host's screen and audio.
+//! Joins a room through its invite and watches whoever shares; optionally
+//! shares a test pattern too. Every line typed goes to the room's chat.
+
+mod cli;
 
 use clap::{Parser, ValueEnum};
-use harmony_media::receiver::ReceiverConfig;
+use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
 use harmony_media::session::{
-    ViewerEnd, ViewerEvent, ViewerSession, chat_from_stdin, chat_line, run_viewer,
+    RoomEntry, RoomSession, SessionControl, Sharing, chat_from_stdin, run_room,
 };
-use harmony_media::voice::Microphone;
 use tracing_subscriber::EnvFilter;
 
-/// Microphone for the voice chat.
+use cli::Mic;
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum Mic {
-    /// Listen only.
+enum Share {
     None,
-    /// The system's default input.
-    Default,
-    /// Quiet test tone.
+    /// Moving test pattern and a quiet tone.
     Test,
 }
 
 #[derive(Debug, Parser)]
-#[command(about = "Watch a Harmony room")]
+#[command(about = "Join a Harmony room")]
 struct Args {
-    /// Invite link (harmony://sala/<id> or https://<host>/s/<id>) or room id.
+    /// Invite link (https://<host>/s/<id> or harmony://<host>/s/<id>) or room id.
     link: String,
-    /// Signaling WebSocket URL. Default: taken from an https invite link,
-    /// else $HARMONY_SIGNALING_URL, else ws://127.0.0.1:8080/ws.
+    /// Signaling WebSocket URL. Default: taken from the invite link, else
+    /// $HARMONY_SIGNALING_URL, else ws://127.0.0.1:8080/ws.
     #[arg(long)]
     server: Option<String>,
-    #[arg(long, default_value = "Viewer")]
+    #[arg(long, default_value = "Guest")]
     name: String,
-    /// Jitter buffer in ms.
-    #[arg(long, default_value_t = 75, value_parser = clap::value_parser!(u32).range(20..=500))]
-    latency: u32,
     /// Voice chat microphone.
     #[arg(long, value_enum, default_value_t = Mic::None)]
     mic: Mic,
@@ -40,6 +37,15 @@ struct Args {
     /// `wpctl status`) instead of the system default.
     #[arg(long, value_name = "NODE")]
     mic_source: Option<String>,
+    /// Share something in the room too.
+    #[arg(long, value_enum, default_value_t = Share::None)]
+    share: Share,
+    /// Force an encoder for `--share`: vah264enc, nvh264enc or x264enc.
+    #[arg(long)]
+    encoder: Option<String>,
+    /// Do not watch other people's transmissions.
+    #[arg(long)]
+    no_watch: bool,
 }
 
 #[tokio::main]
@@ -52,62 +58,40 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     harmony_media::init()?;
 
-    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let mut names = std::collections::HashMap::new();
-        while let Some(event) = events.recv().await {
-            match event {
-                ViewerEvent::Joined { host, host_name } => {
-                    println!("Entrou na sala de {host_name}. Conectando...");
-                    println!("(Para conversar no chat, digite e tecle Enter.)");
-                    names.insert(host, host_name);
-                }
-                ViewerEvent::Connected => println!("Conectado direto a quem transmite."),
-                ViewerEvent::Reconnecting => {
-                    println!("A conexão caiu. Entrando de novo na sala...")
-                }
-                ViewerEvent::PeerJoined { peer, name } => {
-                    println!("{name} está na sala.");
-                    names.insert(peer, name);
-                }
-                ViewerEvent::Interrupted
-                | ViewerEvent::SignalingLost
-                | ViewerEvent::PeerLeft { .. } => {}
-                ViewerEvent::Voice(event) => tracing::info!(?event, "voice"),
-                ViewerEvent::Chat(event) => println!("{}", chat_line(&event, &names)),
-            }
-        }
-    });
-
-    let session = ViewerSession {
-        link: args.link,
-        server: args.server,
-        name: args.name,
-        receiver: ReceiverConfig {
-            latency_ms: args.latency,
-            video_sink: None,
-            microphone: match (args.mic, args.mic_source) {
-                (Mic::None, _) => Microphone::None,
-                (Mic::Default, Some(source)) => Microphone::Target(source),
-                (Mic::Default, None) => Microphone::Default,
-                (Mic::Test, _) => Microphone::Test,
-            },
-        },
-    };
     let (controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Share::Test = args.share {
+        let config = SenderConfig {
+            video: VideoSource::Test,
+            audio: AudioSource::Test,
+            encoder: cli::encoder(args.encoder.as_deref())?,
+            max_width: 1280,
+            max_height: 720,
+            fps: 30,
+            bitrate_kbps: 2500,
+        };
+        controls
+            .send(SessionControl::StartSharing(Box::new(Sharing {
+                config,
+                keep_alive: Box::new(()),
+            })))
+            .map_err(|_| anyhow::anyhow!("session gone"))?;
+    }
+    let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+    cli::print_events(events, controls.clone(), !args.no_watch);
     chat_from_stdin(controls);
-    let end = run_viewer(session, events_tx, controls_rx, async {
+
+    let session = RoomSession {
+        entry: RoomEntry::Join {
+            link: args.link,
+            server: args.server,
+        },
+        name: args.name,
+        microphone: args.mic.microphone(args.mic_source),
+    };
+    let end = run_room(session, events_tx, controls_rx, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
-    match end {
-        ViewerEnd::RoomClosed { reason } => println!("Transmissão encerrada ({reason})."),
-        ViewerEnd::ConnectionLost => println!("Conexão com quem transmite perdida."),
-        ViewerEnd::Unreachable => println!(
-            "Não foi possível conectar direto a quem transmite: a rede de um dos lados \
-             bloqueia conexões diretas. Tente outra rede ou uma VPN como o Tailscale."
-        ),
-        ViewerEnd::Stopped | ViewerEnd::EndOfStream => {}
-    }
+    cli::print_end(&end);
     Ok(())
 }

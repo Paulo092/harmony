@@ -164,9 +164,7 @@ impl Voice {
         if self.mic_tee.is_none() {
             return Ok(None);
         }
-        let index = i32::try_from(mline).map_err(|_| glib::bool_error!("m-line out of range"))?;
-        let transceiver = webrtc
-            .emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&index])
+        let transceiver = transceiver_at(webrtc, mline)
             .ok_or_else(|| glib::bool_error!("no transceiver for voice m-line {mline}"))?;
         transceiver.set_property("direction", WebRTCRTPTransceiverDirection::Sendrecv);
         // Asking for `sink_<mline>` attaches the pad to that transceiver.
@@ -323,6 +321,17 @@ impl Voice {
         }
         let _ = self.pipeline.remove_many(&playback.elements);
     }
+}
+
+/// The transceiver on m-line `mline`. Not `get-transceiver(mline)`: that
+/// counts transceivers, and the chat's data channel takes an m-line without
+/// being one.
+fn transceiver_at(webrtc: &gst::Element, mline: u32) -> Option<WebRTCRTPTransceiver> {
+    (0..)
+        .map_while(|index: i32| {
+            webrtc.emit_by_name::<Option<WebRTCRTPTransceiver>>("get-transceiver", &[&index])
+        })
+        .find(|t| t.property::<u32>("mlineindex") == mline)
 }
 
 /// Which m-line of an SDP carries voice (payload [`VOICE_PT`]).

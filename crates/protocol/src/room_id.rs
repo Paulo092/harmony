@@ -89,6 +89,20 @@ pub fn signaling_url_from_invite(link: &str) -> Option<String> {
     (!base.is_empty()).then(|| format!("{scheme}://{base}/ws"))
 }
 
+/// The shareable `https://<host>/s/<id>` invite for the room a link points
+/// to (`http` on this machine), so anyone in the room can pass it on.
+/// `None` for links without a host.
+pub fn invite_from_link(link: &str) -> Option<String> {
+    let room = RoomId::from_link(link).ok()?;
+    let ws = signaling_url_from_invite(link)?;
+    let (scheme, rest) = match ws.strip_prefix("wss://") {
+        Some(rest) => ("https", rest),
+        None => ("http", ws.strip_prefix("ws://")?),
+    };
+    let base = rest.strip_suffix("/ws")?;
+    Some(room.invite_url(&format!("{scheme}://{base}")))
+}
+
 /// `localhost`, `127.x.x.x` or `[::1]`, with or without a port.
 fn is_loopback(host: &str) -> bool {
     let name = if host.starts_with('[') {
@@ -203,6 +217,22 @@ mod tests {
             None
         );
         assert_eq!(signaling_url_from_invite(ID), None);
+    }
+
+    #[test]
+    fn invite_from_any_link_form() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let https = format!("https://abc.trycloudflare.com/s/{id}");
+        assert_eq!(invite_from_link(&https).as_deref(), Some(https.as_str()));
+        assert_eq!(
+            invite_from_link(&format!("harmony://abc.trycloudflare.com/s/{id}")).as_deref(),
+            Some(https.as_str())
+        );
+        assert_eq!(
+            invite_from_link(&format!("harmony://127.0.0.1:8080/s/{id}")),
+            Some(format!("http://127.0.0.1:8080/s/{id}"))
+        );
+        assert_eq!(invite_from_link(id), None);
     }
 
     #[test]

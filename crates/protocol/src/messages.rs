@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::RoomId;
 
-/// Maximum number of viewers in a room (the host is not counted).
-pub const MAX_VIEWERS: usize = 4;
+/// Maximum number of guests in a room (the host is not counted): rooms hold
+/// up to 5 people.
+pub const MAX_GUESTS: usize = 4;
 
 /// Maximum length of a display name, in characters.
 pub const MAX_NAME_CHARS: usize = 32;
@@ -21,11 +22,16 @@ impl fmt::Display for PeerId {
     }
 }
 
+/// Everyone in a room talks, chats and may share the screen; the roles only
+/// say who opened it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// Opened the room (and runs its signaling server); the room ends when
+    /// the host leaves.
     Host,
-    Viewer,
+    /// Joined through the invite.
+    Guest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,10 +67,15 @@ pub enum ClientMessage {
     Offer {
         to: PeerId,
         sdp: String,
+        /// See [`Stream`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Answer {
         to: PeerId,
         sdp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Candidate {
         to: PeerId,
@@ -72,11 +83,28 @@ pub enum ClientMessage {
         #[serde(default)]
         sdp_mid: Option<String>,
         sdp_m_line_index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Mute {
         muted: bool,
     },
+    /// Started or stopped sharing the screen; to everyone.
+    Sharing {
+        sharing: bool,
+    },
+    /// Asks `to` for its transmission (or says we stopped watching).
+    Watch {
+        to: PeerId,
+        watching: bool,
+    },
 }
+
+/// Which connection between two peers an SDP or candidate belongs to: `None`
+/// is the mesh connection (voice + chat), `Some(sharer)` the one carrying
+/// `sharer`'s transmission. Two people may watch each other at once, so the
+/// sharer's id, not just "a transmission", tells them apart.
+pub type Stream = Option<PeerId>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -102,10 +130,14 @@ pub enum ServerMessage {
     Offer {
         from: PeerId,
         sdp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Answer {
         from: PeerId,
         sdp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Candidate {
         from: PeerId,
@@ -113,10 +145,20 @@ pub enum ServerMessage {
         #[serde(default)]
         sdp_mid: Option<String>,
         sdp_m_line_index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream: Stream,
     },
     Mute {
         from: PeerId,
         muted: bool,
+    },
+    Sharing {
+        from: PeerId,
+        sharing: bool,
+    },
+    Watch {
+        from: PeerId,
+        watching: bool,
     },
     RoomClosed {
         reason: String,
@@ -142,7 +184,7 @@ pub enum ErrorCode {
     RoomNotFound,
     #[error("room already has a host")]
     RoomExists,
-    #[error("room already has {MAX_VIEWERS} viewers")]
+    #[error("room already has {MAX_GUESTS} guests")]
     RoomFull,
     #[error("target peer is not in this room")]
     UnknownPeer,
@@ -179,17 +221,37 @@ mod tests {
         assert_client(
             ClientMessage::Join {
                 room: room(),
-                role: Role::Viewer,
+                role: Role::Guest,
                 name: "Ana".into(),
             },
-            json!({"type": "join", "room": "0123456789abcdef0123456789abcdef", "role": "viewer", "name": "Ana"}),
+            json!({"type": "join", "room": "0123456789abcdef0123456789abcdef", "role": "guest", "name": "Ana"}),
         );
         assert_client(
             ClientMessage::Offer {
                 to: PeerId(2),
                 sdp: "v=0".into(),
+                stream: None,
             },
             json!({"type": "offer", "to": 2, "sdp": "v=0"}),
+        );
+        assert_client(
+            ClientMessage::Answer {
+                to: PeerId(2),
+                sdp: "v=0".into(),
+                stream: Some(PeerId(2)),
+            },
+            json!({"type": "answer", "to": 2, "sdp": "v=0", "stream": 2}),
+        );
+        assert_client(
+            ClientMessage::Sharing { sharing: true },
+            json!({"type": "sharing", "sharing": true}),
+        );
+        assert_client(
+            ClientMessage::Watch {
+                to: PeerId(4),
+                watching: false,
+            },
+            json!({"type": "watch", "to": 4, "watching": false}),
         );
         assert_client(
             ClientMessage::Candidate {
@@ -197,6 +259,7 @@ mod tests {
                 candidate: "candidate:1 1 UDP 1 10.0.0.1 5000 typ host".into(),
                 sdp_mid: Some("0".into()),
                 sdp_m_line_index: 0,
+                stream: None,
             },
             json!({
                 "type": "candidate", "to": 1,
