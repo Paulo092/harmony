@@ -7,6 +7,8 @@ Design doc completo (com diagrama, anterior à retirada do player web — este a
 ## O que é
 Harmony é um app desktop para Linux que transmite tela e áudio do sistema para até 4 espectadores, com chat de voz entre todos, direto entre os pares via WebRTC. Quem transmite e quem assiste usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
 
+Direção (decisão de 2026-12-08): o Harmony caminha para uma sala no estilo do Discord, mas P2P — até 5 pessoas iguais, com voz, chat de texto com imagens e arquivos, e qualquer uma pode transmitir a tela, inclusive várias ao mesmo tempo. Chega por etapas (v0.4–v0.6, ver Roadmap); até lá vale o modelo atual de um host e espectadores.
+
 Por que a voz é embutida: a voz recebida é tocada pelo próprio processo do Harmony, e o `audio-patchbay` sempre exclui o PID do Harmony. Assim a voz da chamada nunca entra no stream de áudio do sistema, sem o usuário configurar nada — com um app de voz separado (Discord, Mumble), ele teria de lembrar de excluí-lo.
 
 ## Problema que resolve
@@ -17,8 +19,10 @@ No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o D
 - Áudio: "Sem áudio", "Todo o sistema (exceto Harmony)" ou "Apps específicos". Estéreo, sem eco.
 - Chat de voz entre todos (host + até 4 espectadores): mudo, volume por pessoa, indicador de quem fala. A voz nunca entra no stream de áudio do sistema.
 - Um app só para os dois papéis (Transmitir / Entrar numa sala), aberto pelo esquema `harmony://`.
-- Salas por link de convite; até 4 espectadores; conexão sempre direta entre os computadores (sem relay TURN).
-- Fora do escopo: chat de texto, contas, gravação/histórico, mais de 4 espectadores, player web/navegador, app para Windows/macOS, controle remoto.
+- Salas por link de convite; até 5 pessoas (antes da v0.4: host + 4 espectadores); conexão sempre direta entre os computadores (sem relay TURN).
+- Chat de texto na sala (v0.4), com imagens e arquivos até 25 MB (v0.6), direto entre os computadores por canal de dados do WebRTC. Só recebe quem está na sala; nada é guardado (sem histórico, nem para quem entra depois).
+- Qualquer participante transmite a tela (v0.5); várias transmissões ao mesmo tempo; cada pessoa escolhe quais assistir (assistir é opcional e só então custa rede e CPU).
+- Fora do escopo: contas, gravação/histórico, mensagens para quem está fora da sala, mais de 5 pessoas por sala, player web/navegador, app para Windows/macOS, controle remoto.
 
 ## Arquitetura
 ```
@@ -40,6 +44,19 @@ Entre espectadores: conexões só de voz (malha).
 Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN público só para descobrir o IP público. Mídia nunca passa por servidor algum: sem conexão direta, não há conexão.
 ```
 
+Arquitetura-alvo (v0.4–v0.6, decisão de 2026-12-08):
+```
+SALA = até 5 participantes iguais (quem criou a sala hospeda a sinalização + túnel)
+
+Malha permanente: cada par de participantes tem UMA conexão com
+  voz (faixa própria, como hoje) + canal de dados "chat" (texto; imagens/arquivos em pedaços)
+
+Transmissão (qualquer participante, várias ao mesmo tempo), estrela a partir de quem transmite:
+  captura → UM encoder H.264 + Opus do sistema → tee após o payloader → conexão de vídeo
+  própria para cada pessoa que escolheu assistir (aberta e fechada sob demanda, sem
+  renegociar a conexão da malha)
+```
+
 ## Decisões técnicas (já tomadas — não reabrir sem motivo)
 | Área | Decisão |
 | --- | --- |
@@ -52,13 +69,14 @@ Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN 
 | Sinalização | `axum` + WebSocket + `tokio`; serve também a página estática de convite |
 | TURN/STUN | Sem TURN: a mídia só trafega direto entre os computadores (decisão de 2026-12-07; custo: sem conexão quando os NATs dos dois lados são simétricos/restritivos). STUN público configurável (padrão `stun:stun.l.google.com:19302`). O suporte a TURN (credenciais REST, coturn) continua no código, desligado; só é ativado se essa decisão for revista |
 | Hospedagem da sinalização | Qualquer host com WebSocket. Sem conta: servidor na máquina do host exposto por Cloudflare Quick Tunnel (`cloudflared tunnel --url http://localhost:8080`, endereço muda a cada uso); o app sobe os dois sozinho ao transmitir e o host se conecta ao servidor local, não pelo túnel. O DNS de um endereço novo pode levar ~1 min para resolver (cache negativo do provedor), então o cliente tenta conectar por até 90 s. STUN padrão no servidor quando `HARMONY_STUN_URLS` não está definida. Com conta: plano grátis do Render (dorme após 15 min parado) |
-| Vídeo | H.264 Constrained Baseline; encoders: `vah264enc` → `nvh264enc` → `x264enc tune=zerolatency speed-preset=veryfast`; 2,5–6 Mbps por par, GOP 2 s, sem B-frames |
+| Vídeo | H.264 Constrained Baseline; encoders: `vah264enc` → `nvh264enc` → `x264enc tune=zerolatency speed-preset=veryfast`; 2,5–6 Mbps por transmissão, GOP 2 s, sem B-frames. Um encoder por transmissão, compartilhado por todos os espectadores (`tee` depois do payloader; decisão de 2026-12-08, antes era um encoder por espectador): o custo de quem transmite não cresce com o número de espectadores, e nenhum encoder é destruído no meio da transmissão (destruir uma sessão NVENC com outra ativa derrubava o app no driver NVIDIA 620.85). Custo: a mesma taxa para todos; um pedido de quadro-chave (PLI) de um espectador gera quadro-chave para todos. Um `valve` para o encoder quando ninguém assiste |
 | Recepção no app | Só H.264 e Opus, em cadeias fixas (sem `decodebin`); outro formato negociado é descartado. Decoders: `vah264dec` → `nvh264dec` → `avdec_h264`; `latency` do `webrtcbin` em 50–100 ms |
 | Áudio do sistema | Opus 48 kHz estéreo, 128 kbps, `audio-type=generic`, frame 20 ms, FEC ligado, DTX desligado; SDP com `stereo=1;sprop-stereo=1;maxaveragebitrate=128000` |
 | Processamento do áudio do sistema | AEC, supressão de ruído e AGC sempre DESLIGADOS |
 | Voz | Opus 48 kHz mono, 32 kbps, `audio-type=voice`, frame 20 ms, FEC e DTX ligados; faixa separada da do áudio do sistema no SDP |
 | Processamento da voz | `webrtcdsp` (AEC, ruído, AGC) com `webrtcechoprobe` na saída de voz |
-| Topologia | Estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` e um encoder de vídeo por espectador) + conexões só de voz entre espectadores (malha) |
+| Topologia | Até a v0.4: estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` por espectador, encoder compartilhado) + conexões só de voz entre espectadores (malha). A partir da v0.4/v0.5 (decisão de 2026-12-08): malha permanente entre todos com voz + canal de dados, e uma estrela por transmissão, só com quem escolheu assistir |
+| Chat de texto e mídia | Canal de dados do WebRTC (SCTP sobre DTLS, plugin `sctp`) na conexão da malha, nunca pela sinalização (o chat continua se o servidor cair). Texto chega a todos os conectados; imagens e arquivos até 25 MB em pedaços, com prévia de imagem e salvamento só por clique (nunca abrir automaticamente). Sem histórico guardado |
 | Segurança | DTLS-SRTP (padrão WebRTC); id de sala aleatório de 128 bits |
 | Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1. AppImage antecipado para a v0.3.3 (decisão de 2026-12-07: quem assiste não precisa instalar nada): gerado num Ubuntu 24.04 (`packaging/appimage/`), exige glibc 2.39+; leva GStreamer só com os plugins usados, GTK4/libadwaita e `cloudflared`; usa do sistema glibc, drivers gráficos, `libva` e `libpipewire`; na primeira execução registra o `.desktop` e o `harmony://` em `~/.local/share` apontando para o arquivo |
 
@@ -141,8 +159,10 @@ harmony/
 - Erros visíveis: portal negado, PipeWire ausente (oferece fallback), conexão direta impossível (explica que a rede de um dos lados bloqueia P2P e sugere outra rede ou uma VPN como Tailscale), sala encerrada, microfone negado (entra só ouvindo), app não instalado (a página do convite mostra como instalar).
 
 ## Riscos conhecidos
-- Um encoder por espectador satura CPU/GPU acima de 3–4 pares → priorizar encoder por hardware; v2 usa encode compartilhado (`tee`) e simulcast.
-- Upload: 4 × 6 Mbps = 24 Mbps → teto total configurável dividido entre os pares.
+- Encoder: resolvido com um encoder compartilhado por transmissão (v0.3.5); simulcast fica para a v2.
+- Upload: 4 × 6 Mbps = 24 Mbps por transmissão → assistir é opcional; teto total configurável dividido entre os pares.
+- Várias transmissões assistidas ao mesmo tempo: uma decodificação e 2,5–6 Mbps de download cada → decodificação por hardware; a interface destaca uma e as outras só tocam se a pessoa abrir.
+- Arquivos no chat ocupam a mesma rede da transmissão → limite de 25 MB, envio em pedaços com controle de fluxo (`buffered-amount`) para não travar voz e vídeo.
 - Portais diferem entre GNOME, KDE e wlroots → testar nos três; fallback sem DMA-BUF.
 - NAT simétrico/restritivo nos dois lados (algumas operadoras com CGNAT, redes corporativas) → sem TURN, a conexão não fecha. Mitigação: erro claro no app; como alternativa, usar uma VPN P2P (Tailscale). Reativar o TURN exige rever a decisão.
 - Som da tela sai no alto-falante e volta pelo microfone → recomendar fone; opção de usar o monitor do sink padrão como referência do `webrtcechoprobe`.
@@ -161,8 +181,13 @@ harmony/
    - Sem esquema `harmony://`, salas múltiplas nem voz: ficam para a v1.0. Os instaladores da v0.1.1 passam a incluir o `harmony` (`cloudflared` como dependência opcional).
 4. v0.2 — `audio-patchbay` com include/exclude e religação automática; no app, modo de áudio e apps escolhidos podem ser trocados durante a transmissão (a faixa de áudio existe sempre que o patchbay funciona; "Sem áudio" é silêncio, para poder ligar depois sem reconectar).
 5. v0.3 — chat de voz: malha, `webrtcdsp`, saída de voz marcada e excluída do stream, mudo e volume por pessoa.
-6. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas, 4 espectadores, Flatpak (o AppImage veio antes, na v0.3.3; o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
-7. v2 — SFU opcional (LiveKit ou mediasoup) para mais espectadores e voz em grupo maior, simulcast, app/transmissão no Windows (WASAPI loopback).
+6. v0.3.x — AppImage (v0.3.3, antecipado da v1.0); reconexão automática de quem assiste (v0.3.4); encoder compartilhado por transmissão (v0.3.5).
+7. v0.4 — sala de participantes iguais: malha permanente com voz + canal de dados; chat de texto; protocolo sem papéis fixos de host/viewer (exceto quem hospeda a sinalização).
+8. v0.5 — qualquer participante transmite; várias transmissões ao mesmo tempo; escolher quais assistir (uma em destaque).
+9. v0.6 — imagens (com prévia) e arquivos até 25 MB no chat.
+10. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas de até 5 pessoas, Flatpak (o AppImage veio antes, na v0.3.3; o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
+11. Depois da v1.0 — sala fixa sem link novo a cada vez (ponto de encontro estável); histórico local opcional.
+12. v2 — SFU opcional (LiveKit ou mediasoup) para mais espectadores e voz em grupo maior, simulcast, app/transmissão no Windows (WASAPI loopback).
 
 ## Glossário
 - **Nó (node)**: qualquer fonte, destino ou stream no grafo do PipeWire.

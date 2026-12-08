@@ -1,14 +1,21 @@
-//! Host pipeline: one capture branch shared through a `tee`, and per viewer a
-//! bin with its own H.264 encoder, Opus encoder and `webrtcbin`.
+//! Host pipeline: the transmission is encoded once and shared through `tee`s
+//! after the payloaders; per viewer a bin holds only queues and `webrtcbin`.
 //!
 //! ```text
-//! video src → videorate → videoscale → videoconvert → caps → tee ─┬→ viewer bin
-//! audio src → audioconvert → audioresample → caps ──────→ tee ─┤
-//! microphone (crate::voice) ───────────────────────────→ tee ─┘
-//! viewer bin: queue → h264 enc → rtph264pay ─┐ (sendonly)
-//!             queue → opusenc → rtpopuspay ──┤ (sendonly)
-//!             queue → rtpopuspay (voice) ────┴→ webrtcbin (voice: sendrecv)
+//! video src → videorate → videoscale → videoconvert → caps → valve → queue
+//!           → h264 enc → rtph264pay → tee ─┬→ viewer bin
+//! audio src → audioconvert → audioresample → caps → valve → queue
+//!           → opusenc → rtpopuspay → tee ──┤
+//! microphone (crate::voice) ─────────────→ tee ─┘
+//! viewer bin: queue (video RTP) ─┐ (sendonly)
+//!             queue (audio RTP) ─┤ (sendonly)
+//!             queue → rtpopuspay (voice) ─┴→ webrtcbin (voice: sendrecv)
 //! ```
+//!
+//! One encoder for everyone: the cost of sharing does not grow with the
+//! viewers, and no encoder is torn down while the transmission runs
+//! (destroying one NVENC session while another encoded crashed the NVIDIA
+//! driver). The valves stop the encoders while nobody watches.
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -63,7 +70,7 @@ pub struct SenderConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    /// Video bitrate per viewer.
+    /// Video bitrate (the same stream goes to every viewer).
     pub bitrate_kbps: u32,
     /// Voice chat with the viewers.
     pub microphone: Microphone,
@@ -75,11 +82,19 @@ struct Viewer {
     tee_pads: Vec<gst::Pad>,
 }
 
+/// An encoded stream shared by all viewers.
+struct Shared {
+    /// After the payloader: one pad per viewer.
+    tee: gst::Element,
+    /// Closed (dropping) while there is no viewer.
+    valve: gst::Element,
+    encoder: gst::Element,
+}
+
 pub struct Sender {
     pipeline: gst::Pipeline,
-    video_tee: gst::Element,
-    audio_tee: Option<gst::Element>,
-    config: SenderConfig,
+    video: Shared,
+    audio: Option<Shared>,
     voice: Arc<Voice>,
     ice: WebrtcIce,
     signaling: SignalingSender,
@@ -94,14 +109,13 @@ impl Sender {
         events: PeerEvents,
     ) -> Result<Self, MediaError> {
         let pipeline = gst::Pipeline::with_name("harmony-send");
-        let video_tee = build_video(&pipeline, &config)?;
-        let audio_tee = build_audio(&pipeline, &config.audio)?;
+        let video = build_video(&pipeline, &config)?;
+        let audio = build_audio(&pipeline, &config.audio)?;
         let voice = Arc::new(Voice::new(&pipeline, &config.microphone)?);
         Ok(Self {
             pipeline,
-            video_tee,
-            audio_tee,
-            config,
+            video,
+            audio,
             voice,
             ice: WebrtcIce::default(),
             signaling,
@@ -145,6 +159,28 @@ impl Sender {
         self.voice.set_volume(peer, volume);
     }
 
+    /// Asks the video encoder for a key frame, so a viewer that just
+    /// connected gets a picture without waiting for the next GOP. Viewers
+    /// also ask by themselves (RTCP PLI); this saves a round trip.
+    pub fn request_keyframe(&self) {
+        let event = gst::event::CustomUpstream::new(
+            gst::Structure::builder("GstForceKeyUnit")
+                .field("all-headers", true)
+                .build(),
+        );
+        if !self.video.encoder.send_event(event) {
+            tracing::debug!("the encoder ignored the key frame request");
+        }
+    }
+
+    /// Opens the encoders' valves while someone watches.
+    fn update_valves(&self) {
+        let idle = self.viewers.is_empty();
+        for shared in std::iter::once(&self.video).chain(self.audio.as_ref()) {
+            shared.valve.set_property("drop", idle);
+        }
+    }
+
     /// Reacts to room events and to the viewers' answers and candidates.
     pub fn handle(&mut self, msg: &ServerMessage) -> Result<(), MediaError> {
         match msg {
@@ -182,50 +218,9 @@ impl Sender {
         self.ice.apply(&webrtc);
         bin.add(&webrtc)?;
 
-        let video = [
-            leaky_queue()?,
-            self.config
-                .encoder
-                .make(self.config.bitrate_kbps, self.config.fps)?,
-            capsfilter("video/x-h264,profile=constrained-baseline,stream-format=byte-stream")?,
-            make_with(
-                "rtph264pay",
-                &[
-                    ("config-interval", "-1"),
-                    ("aggregate-mode", "zero-latency"),
-                    ("pt", &VIDEO_PT.to_string()),
-                ],
-            )?,
-            capsfilter(&format!(
-                "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload={VIDEO_PT}"
-            ))?,
-        ];
-        add_branch(&bin, &webrtc, &video, "video")?;
-
-        if self.audio_tee.is_some() {
-            let audio = [
-                leaky_queue()?,
-                make_with(
-                    "opusenc",
-                    &[
-                        ("bitrate", "128000"),
-                        ("audio-type", "generic"),
-                        ("frame-size", "20"),
-                        ("inband-fec", "true"),
-                        // FEC only kicks in when the encoder expects losses.
-                        ("packet-loss-percentage", "5"),
-                        ("dtx", "false"),
-                    ],
-                )?,
-                make_with("rtpopuspay", &[("pt", &AUDIO_PT.to_string())])?,
-                // Extra fields end up in the SDP fmtp line.
-                capsfilter(&format!(
-                    "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload={AUDIO_PT},\
-                     encoding-params=(string)2,stereo=(string)1,sprop-stereo=(string)1,\
-                     maxaveragebitrate=(string)128000"
-                ))?,
-            ];
-            add_branch(&bin, &webrtc, &audio, "audio")?;
+        add_branch(&bin, &webrtc, &[rtp_queue()?], "video")?;
+        if self.audio.is_some() {
+            add_branch(&bin, &webrtc, &[rtp_queue()?], "audio")?;
         }
 
         let voice_input = self.voice.offer_track(&bin, &webrtc)?;
@@ -270,8 +265,8 @@ impl Sender {
 
         let mut tee_pads = Vec::new();
         let tees = [
-            (Some(&self.video_tee), "video"),
-            (self.audio_tee.as_ref(), "audio"),
+            (Some(&self.video.tee), "video"),
+            (self.audio.as_ref().map(|a| &a.tee), "audio"),
         ];
         for (tee, ghost) in tees {
             let (Some(tee), Some(ghost)) = (tee, bin.static_pad(ghost)) else {
@@ -295,6 +290,7 @@ impl Sender {
                 tee_pads,
             },
         );
+        self.update_valves();
         Ok(())
     }
 
@@ -306,6 +302,7 @@ impl Sender {
         };
         self.voice.stop(peer_id);
         remove_bin(viewer.bin, viewer.tee_pads);
+        self.update_valves();
     }
 }
 
@@ -315,10 +312,7 @@ impl Drop for Sender {
     }
 }
 
-fn build_video(
-    pipeline: &gst::Pipeline,
-    config: &SenderConfig,
-) -> Result<gst::Element, MediaError> {
+fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared, MediaError> {
     let src = match config.video {
         VideoSource::Portal { fd, node_id } => make_with(
             "pipewiresrc",
@@ -347,6 +341,8 @@ fn build_video(
         "video/x-raw,format=NV12,width=[2,{}],height=[2,{}],pixel-aspect-ratio=1/1,framerate={}/1",
         config.max_width, config.max_height, config.fps
     ))?;
+    let valve = closed_valve()?;
+    let encoder = config.encoder.make(config.bitrate_kbps, config.fps)?;
     let tee = make_with("tee", &[("allow-not-linked", "true")])?;
     let chain = [
         src,
@@ -354,17 +350,36 @@ fn build_video(
         make("videoscale")?,
         make("videoconvert")?,
         caps,
+        valve.clone(),
+        leaky_queue()?,
+        encoder.clone(),
+        capsfilter("video/x-h264,profile=constrained-baseline,stream-format=byte-stream")?,
+        make_with(
+            "rtph264pay",
+            &[
+                ("config-interval", "-1"),
+                ("aggregate-mode", "zero-latency"),
+                ("pt", &VIDEO_PT.to_string()),
+            ],
+        )?,
+        capsfilter(&format!(
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload={VIDEO_PT}"
+        ))?,
         tee.clone(),
     ];
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
-    Ok(tee)
+    Ok(Shared {
+        tee,
+        valve,
+        encoder,
+    })
 }
 
 fn build_audio(
     pipeline: &gst::Pipeline,
     source: &AudioSource,
-) -> Result<Option<gst::Element>, MediaError> {
+) -> Result<Option<Shared>, MediaError> {
     let src = match source {
         AudioSource::None => return Ok(None),
         AudioSource::Node { target } => make_with(
@@ -390,20 +405,71 @@ fn build_audio(
             &[("is-live", "true"), ("freq", "440"), ("volume", "0.1")],
         )?,
     };
+    let valve = closed_valve()?;
+    let encoder = make_with(
+        "opusenc",
+        &[
+            ("bitrate", "128000"),
+            ("audio-type", "generic"),
+            ("frame-size", "20"),
+            ("inband-fec", "true"),
+            // FEC only kicks in when the encoder expects losses.
+            ("packet-loss-percentage", "5"),
+            ("dtx", "false"),
+        ],
+    )?;
     let tee = make_with("tee", &[("allow-not-linked", "true")])?;
     let chain = [
         src,
         make("audioconvert")?,
         make("audioresample")?,
         capsfilter("audio/x-raw,rate=48000,channels=2")?,
+        valve.clone(),
+        leaky_queue()?,
+        encoder.clone(),
+        make_with("rtpopuspay", &[("pt", &AUDIO_PT.to_string())])?,
+        // Extra fields end up in the SDP fmtp line.
+        capsfilter(&format!(
+            "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload={AUDIO_PT},\
+             encoding-params=(string)2,stereo=(string)1,sprop-stereo=(string)1,\
+             maxaveragebitrate=(string)128000"
+        ))?,
         tee.clone(),
     ];
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
-    Ok(Some(tee))
+    Ok(Some(Shared {
+        tee,
+        valve,
+        encoder,
+    }))
 }
 
-/// Keeps a slow viewer from stalling the shared capture.
+/// Starts closed: nothing is encoded until the first viewer. Caps and other
+/// sticky events still pass, so the stream is described from the start.
+fn closed_valve() -> Result<gst::Element, MediaError> {
+    make_with(
+        "valve",
+        &[("drop", "true"), ("drop-mode", "forward-sticky-events")],
+    )
+}
+
+/// Per viewer, after the shared encoder: keeps a slow connection from
+/// stalling the others. Measured in time because it holds RTP packets (a key
+/// frame alone is dozens of them).
+fn rtp_queue() -> Result<gst::Element, MediaError> {
+    make_with(
+        "queue",
+        &[
+            ("leaky", "downstream"),
+            ("max-size-buffers", "0"),
+            ("max-size-bytes", "0"),
+            ("max-size-time", "300000000"),
+        ],
+    )
+}
+
+/// Before an encoder: keeps a slow encoder from stalling the capture.
 fn leaky_queue() -> Result<gst::Element, MediaError> {
     make_with(
         "queue",

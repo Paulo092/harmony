@@ -4,7 +4,7 @@ Transmissão de tela para Linux, **com o áudio do sistema**, direto entre os co
 
 Quem transmite e quem assiste usam o mesmo app. A tela e o som vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.3.4, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.3.5, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -171,5 +171,9 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.3: chat de voz entre todos (mudo, volume por pessoa, quem está falando)
 - [x] v0.3.3: AppImage (antecipado da v1.0)
 - [x] v0.3.4: reconexão automática de quem assiste
-- [ ] v1.0: app completo, até 4 espectadores, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
+- [x] v0.3.5: um codificador de vídeo por transmissão, compartilhado por todos os espectadores
+- [ ] v0.4: sala de participantes iguais e chat de texto
+- [ ] v0.5: qualquer um transmite, várias transmissões ao mesmo tempo
+- [ ] v0.6: imagens e arquivos no chat
+- [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

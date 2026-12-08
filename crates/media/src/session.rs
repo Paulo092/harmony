@@ -237,7 +237,10 @@ pub async fn run_host(
             },
             Some(PeerEvent { peer, link }) = peers.recv() => match link {
                 PeerLink::Connected => {
-                    reached.insert(peer);
+                    // ICE reports both `connected` and `completed`.
+                    if reached.insert(peer) {
+                        sender.request_keyframe();
+                    }
                     emit(HostEvent::ViewerConnected { peer });
                 }
                 PeerLink::Disconnected => {
