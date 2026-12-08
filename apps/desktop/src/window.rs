@@ -8,7 +8,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use harmony_media::gst;
-use harmony_media::session::{HostEnd, HostEvent, ViewerEnd, ViewerEvent, VoiceControl};
+use harmony_media::session::{HostEnd, HostEvent, SessionControl, ViewerEnd, ViewerEvent};
 use harmony_media::voice::Microphone;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::unbounded_channel;
@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 use harmony_audio_patchbay::{AppKey, AudioApp, AudioInput, Patchbay};
 
+use crate::chat_panel::ChatPanel;
 use crate::host::{self, AudioChoice, HostOptions, HostUpdate};
 use crate::viewer::{self, ViewerUpdate};
 use crate::voice_panel::VoicePanel;
@@ -405,12 +406,12 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
         .build();
     link_group.add(&link_row);
 
-    let (voice_tx, mut voice_rx) = unbounded_channel::<VoiceControl>();
+    let (voice_tx, mut voice_rx) = unbounded_channel::<SessionControl>();
     let voice = VoicePanel::new(
         "Quem está assistindo",
         "Ninguém entrou ainda",
         options.microphone != Microphone::None,
-        voice_tx,
+        voice_tx.clone(),
     );
     voice.people.set_visible(false);
     voice.mic_group.set_visible(false);
@@ -432,6 +433,8 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
         audio.apps.upcast_ref(),
         stop.upcast_ref(),
     ]);
+    let chat = ChatPanel::new(&clamped(&content), voice_tx, true);
+    chat.split.set_sensitive(false);
 
     copy.connect_clicked({
         let ui = ui.clone();
@@ -469,6 +472,7 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
     glib::spawn_future_local({
         let ui = ui.clone();
         let audio = audio.clone();
+        let chat = chat.clone();
         async move {
             let mut names: BTreeMap<PeerId, String> = BTreeMap::new();
             while let Some(update) = rx.recv().await {
@@ -486,11 +490,13 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
                         link_group.set_visible(true);
                         voice.people.set_visible(true);
                         voice.mic_group.set_visible(true);
+                        chat.split.set_sensitive(true);
                     }
                     HostUpdate::Event(HostEvent::ViewerJoined { peer, name }) => {
                         voice.add(peer, &name);
                         voice.set_status(peer, "Conectando…");
                         ui.toast(&format!("{name} entrou na sala"));
+                        chat.joined(peer, &name);
                         names.insert(peer, name);
                     }
                     HostUpdate::Event(HostEvent::ViewerConnected { peer }) => {
@@ -508,11 +514,13 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
                     }
                     HostUpdate::Event(HostEvent::ViewerLeft { peer }) => {
                         voice.remove(peer);
+                        chat.left(peer);
                         if let Some(name) = names.remove(&peer) {
                             ui.toast(&format!("{name} saiu"));
                         }
                     }
                     HostUpdate::Event(HostEvent::Voice(event)) => voice.update(&event),
+                    HostUpdate::Event(HostEvent::Chat(event)) => chat.update(&event),
                     HostUpdate::Event(HostEvent::SignalingLost) => ui.toast(
                         "A sala saiu da internet: quem já assiste continua, ninguém novo entra",
                     ),
@@ -529,7 +537,12 @@ fn host_live_page(ui: &Ui, options: HostOptions) -> adw::NavigationPage {
             }
         }
     });
-    let page = page("Transmitindo", None, &clamped(&content), false);
+    let header = adw::HeaderBar::new();
+    header.pack_end(&chat.toggle);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&chat.split));
+    let page = page("Transmitindo", None, &toolbar, false);
     page.connect_hidden(move |_| audio.stop_watching());
     page
 }
@@ -610,7 +623,7 @@ fn video_page(
         .tooltip_text("Tela cheia (duplo clique no vídeo)")
         .build();
     // Voice: microphone toggle and a popover with everyone's volume.
-    let (voice_tx, mut voice_rx) = unbounded_channel::<VoiceControl>();
+    let (voice_tx, mut voice_rx) = unbounded_channel::<SessionControl>();
     let voice = VoicePanel::new(
         "Na sala",
         "Ninguém ainda",
@@ -644,7 +657,7 @@ fn video_page(
     transmission.connect_value_changed({
         let voice_tx = voice_tx.clone();
         move |scale| {
-            let _ = voice_tx.send(VoiceControl::SetTransmissionVolume(scale.value()));
+            let _ = voice_tx.send(SessionControl::SetTransmissionVolume(scale.value()));
         }
     });
     let transmission_row = adw::ActionRow::builder()
@@ -665,14 +678,16 @@ fn video_page(
         .popover(&gtk::Popover::builder().child(&popover_content).build())
         .build();
 
+    let chat = ChatPanel::new(&overlay, voice_tx.clone(), false);
     let header = adw::HeaderBar::new();
     header.pack_start(&leave);
     header.pack_end(&fullscreen);
+    header.pack_end(&chat.toggle);
     header.pack_end(&people);
     header.pack_end(&mic_toggle);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&overlay));
+    toolbar.set_content(Some(&chat.split));
 
     let toggle_fullscreen = {
         let window = ui.window.clone();
@@ -748,12 +763,18 @@ fn video_page(
                             format!("Conectando a {host_name}…")
                         });
                         voice.add(host, &format!("{host_name} (transmitindo)"));
+                        chat.set_name(host, &host_name);
                     }
                     ViewerUpdate::Event(ViewerEvent::PeerJoined { peer, name }) => {
                         voice.add(peer, &name);
+                        chat.joined(peer, &name);
                     }
-                    ViewerUpdate::Event(ViewerEvent::PeerLeft { peer }) => voice.remove(peer),
+                    ViewerUpdate::Event(ViewerEvent::PeerLeft { peer }) => {
+                        voice.remove(peer);
+                        chat.left(peer);
+                    }
                     ViewerUpdate::Event(ViewerEvent::Voice(event)) => voice.update(&event),
+                    ViewerUpdate::Event(ViewerEvent::Chat(event)) => chat.update(&event),
                     ViewerUpdate::Event(ViewerEvent::Connected) => {
                         reconnecting = false;
                         status.set_visible(false);

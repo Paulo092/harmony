@@ -4,12 +4,17 @@
 //! [`ClientMessage`]; the server sends [`ServerMessage`]. Peer-to-peer messages
 //! (`offer`, `answer`, `candidate`) carry `to` when sent by a client and are
 //! delivered with `from` instead.
+//!
+//! The room's text chat ([`ChatMessage`]) does not go through the server; it
+//! travels peer to peer over a WebRTC data channel.
 
+mod chat;
 #[cfg(feature = "client")]
 pub mod client;
 mod messages;
 mod room_id;
 
+pub use chat::{CHAT_CHANNEL, ChatError, ChatMessage, MAX_TEXT_CHARS};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_NAME_CHARS, MAX_VIEWERS, PeerId, PeerInfo, Role,
     ServerMessage,

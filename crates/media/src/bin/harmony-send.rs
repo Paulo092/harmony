@@ -7,7 +7,9 @@ use harmony_audio_patchbay::{AppKey, Rules};
 use harmony_capture::{PortalCapture, SessionKind};
 use harmony_media::encoder::H264Encoder;
 use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
-use harmony_media::session::{HostEnd, HostEvent, HostSession, run_host};
+use harmony_media::session::{
+    HostEnd, HostEvent, HostSession, chat_from_stdin, chat_line, run_host,
+};
 use harmony_media::system_audio::SystemAudio;
 use harmony_media::voice::Microphone;
 use tracing_subscriber::EnvFilter;
@@ -161,6 +163,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut names = std::collections::HashMap::new();
         while let Some(event) = events.recv().await {
             match event {
                 HostEvent::RoomReady { invite } => {
@@ -168,8 +171,12 @@ async fn main() -> anyhow::Result<()> {
                         "\nSala criada. Mande este link para quem vai assistir:\n  {invite}\n"
                     );
                     println!("Quem assiste (v0.1): harmony-recv {invite}\n");
+                    println!("(Para conversar no chat, digite e tecle Enter.)\n");
                 }
-                HostEvent::ViewerJoined { name, .. } => println!("{name} entrou na sala."),
+                HostEvent::ViewerJoined { peer, name } => {
+                    println!("{name} entrou na sala.");
+                    names.insert(peer, name);
+                }
                 HostEvent::ViewerUnreachable { .. } => println!(
                     "Não foi possível conectar direto a um espectador: a rede de um dos lados \
                      bloqueia conexões diretas."
@@ -179,6 +186,7 @@ async fn main() -> anyhow::Result<()> {
                 | HostEvent::ViewerLeft { .. }
                 | HostEvent::SignalingLost => {}
                 HostEvent::Voice(event) => tracing::info!(?event, "voice"),
+                HostEvent::Chat(event) => println!("{}", chat_line(&event, &names)),
             }
         }
     });
@@ -198,9 +206,8 @@ async fn main() -> anyhow::Result<()> {
             microphone: args.mic.microphone(args.mic_source),
         },
     };
-    // No voice controls on the command line; the sender stays alive so the
-    // channel never closes.
-    let (_controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    chat_from_stdin(controls);
     let end = run_host(session, events_tx, controls_rx, async {
         let _ = tokio::signal::ctrl_c().await;
     })

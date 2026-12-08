@@ -4,7 +4,7 @@ Transmissão de tela para Linux, **com o áudio do sistema**, direto entre os co
 
 Quem transmite e quem assiste usam o mesmo app. A tela e o som vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.3.5, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.4.0, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz e por texto com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -25,7 +25,8 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Sala aberta na internet sem conta: o app sobe um servidor de sinalização local e o expõe com um [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/). Basta mandar o link para quem vai assistir.
 - Vídeo em H.264, por hardware quando disponível (VA-API, NVENC), senão x264. Áudio em Opus estéreo, 128 kbps.
 - Chat de voz entre todos (quem transmite e quem assiste): cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
-- Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão continua.
+- Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado.
+- Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão, a voz e o chat continuam.
 - Reconexão automática: se a conexão de quem assiste cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem transmite continuar no ar.
 
 ## Limitações
@@ -84,6 +85,7 @@ Abra **Harmony** pelo menu de aplicativos, ou rode `harmony` no terminal.
 
 - **Transmitir:** escolha o nome, o áudio e a qualidade, e clique em *Começar a transmitir*. O sistema pergunta o que compartilhar; em seguida aparece o link da sala, com um botão para copiá-lo. Mande o link para quem vai assistir.
 - **Entrar numa sala:** cole o link, digite seu nome, escolha o microfone (ou "Nenhum", para só ouvir) e clique em *Entrar*. O vídeo abre na janela; clique duas vezes para tela cheia.
+- **Chat:** o botão *Chat* no topo abre o painel de mensagens (com o número de mensagens não lidas). As mensagens vão direto para quem está na sala, não passam por servidor e não ficam guardadas: quem entra depois não vê as anteriores.
 - **Voz:** quem transmite tem o microfone e o volume de cada pessoa na própria tela. Quem assiste tem, no topo do vídeo, o botão do microfone e um painel com o volume da transmissão, o de cada pessoa e quem está falando.
 
 Quem tem o app instalado pode simplesmente clicar no link do convite: a página abre o Harmony direto na sala (link `harmony://<endereço>/s/<id>`). Pelo terminal: `harmony 'https://…trycloudflare.com/s/<id>'`.
@@ -172,8 +174,8 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.3.3: AppImage (antecipado da v1.0)
 - [x] v0.3.4: reconexão automática de quem assiste
 - [x] v0.3.5: um codificador de vídeo por transmissão, compartilhado por todos os espectadores
-- [ ] v0.4: sala de participantes iguais e chat de texto
-- [ ] v0.5: qualquer um transmite, várias transmissões ao mesmo tempo
+- [x] v0.4: chat de texto na sala, direto entre os computadores, sem histórico
+- [ ] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [ ] v0.6: imagens e arquivos no chat
 - [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

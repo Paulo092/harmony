@@ -26,8 +26,10 @@ use gst_webrtc::{WebRTCRTPTransceiver, WebRTCRTPTransceiverDirection, WebRTCSDPT
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::client::SignalingSender;
-use harmony_protocol::{IceServer, PeerId, ServerMessage};
+use harmony_protocol::{ChatMessage, IceServer, PeerId, ServerMessage};
+use tokio::sync::mpsc::UnboundedSender;
 
+use crate::chat::{Chat, ChatIncoming};
 use crate::encoder::H264Encoder;
 use crate::ice::WebrtcIce;
 use crate::util::{capsfilter, discard, make, make_with, remove_bin};
@@ -96,6 +98,7 @@ pub struct Sender {
     video: Shared,
     audio: Option<Shared>,
     voice: Arc<Voice>,
+    chat: Arc<Chat>,
     ice: WebrtcIce,
     signaling: SignalingSender,
     events: PeerEvents,
@@ -107,6 +110,7 @@ impl Sender {
         config: SenderConfig,
         signaling: SignalingSender,
         events: PeerEvents,
+        chat: UnboundedSender<ChatIncoming>,
     ) -> Result<Self, MediaError> {
         let pipeline = gst::Pipeline::with_name("harmony-send");
         let video = build_video(&pipeline, &config)?;
@@ -117,6 +121,7 @@ impl Sender {
             video,
             audio,
             voice,
+            chat: Chat::new(chat),
             ice: WebrtcIce::default(),
             signaling,
             events,
@@ -157,6 +162,11 @@ impl Sender {
     /// A viewer's voice volume, 0.0–2.0.
     pub fn set_volume(&self, peer: PeerId, volume: f64) {
         self.voice.set_volume(peer, volume);
+    }
+
+    /// Sends a chat message to every viewer; returns how many got it.
+    pub fn send_chat(&self, message: &ChatMessage) -> usize {
+        self.chat.send(message)
     }
 
     /// Asks the video encoder for a key frame, so a viewer that just
@@ -257,6 +267,9 @@ impl Sender {
             self.events.clone(),
         );
         peer::offer_on_negotiation(&webrtc, peer_id, self.signaling.clone());
+        // After the offer handler (opening may ask for the offer at once)
+        // and before the media has caps, so the first offer includes it.
+        self.chat.open(peer_id, &webrtc);
 
         self.pipeline.add(&bin)?;
         // Bring the bin up before data arrives so the tee never pushes into a
@@ -301,6 +314,7 @@ impl Sender {
             return;
         };
         self.voice.stop(peer_id);
+        self.chat.remove(peer_id);
         remove_bin(viewer.bin, viewer.tee_pads);
         self.update_valves();
     }

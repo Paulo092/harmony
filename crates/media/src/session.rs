@@ -2,7 +2,7 @@
 //! the room, drive the pipeline from signaling and ICE events, and report
 //! progress as events.
 //!
-//! Voice chat runs inside both sessions: they take [`VoiceControl`] commands
+//! Voice chat runs inside both sessions: they take [`SessionControl`] commands
 //! (mute, volumes) and report [`VoiceEvent`]s (who is speaking, who muted).
 //!
 //! The signaling server is only needed to set connections up. Once a peer is
@@ -20,12 +20,13 @@ use gst::prelude::*;
 use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError};
 use harmony_protocol::{
-    ClientMessage, ErrorCode, PeerId, PeerInfo as RoomPeer, Role, RoomId, RoomIdError,
+    ChatMessage, ClientMessage, ErrorCode, PeerId, PeerInfo as RoomPeer, Role, RoomId, RoomIdError,
     ServerMessage, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until};
 
+use crate::chat::ChatIncoming;
 use crate::ice::WebrtcIce;
 use crate::receiver::{Receiver, ReceiverConfig};
 use crate::sender::{Sender, SenderConfig};
@@ -59,13 +60,91 @@ pub enum SessionError {
 
 /// Commands from the user while a session runs.
 #[derive(Debug, Clone, PartialEq)]
-pub enum VoiceControl {
+pub enum SessionControl {
     /// Own microphone.
     SetMuted(bool),
     /// Someone's voice volume, 0.0–2.0 (1.0 is unchanged).
     SetVolume { peer: PeerId, volume: f64 },
     /// Viewer only: the transmission's audio, 0.0–2.0.
     SetTransmissionVolume(f64),
+    /// Sends a chat message to everyone in the room.
+    SendChat(String),
+}
+
+/// The room's text chat, as seen by this participant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    /// Our own message, as sent (cleaned up); `delivered` counts who got it
+    /// (0: nobody connected yet).
+    Sent {
+        text: String,
+        delivered: usize,
+    },
+    /// Our message was not sent (empty, too long…); `reason` is for the user
+    /// (pt-BR).
+    Rejected {
+        reason: String,
+    },
+    Received {
+        from: PeerId,
+        text: String,
+    },
+}
+
+/// Command-line chat: every line typed on stdin is sent as a message.
+/// Reads on a plain thread (stdin blocks); ends with stdin.
+pub fn chat_from_stdin(controls: UnboundedSender<SessionControl>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if !line.trim().is_empty() && controls.send(SessionControl::SendChat(line)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Command-line rendering of a chat event (pt-BR).
+pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> String {
+    match event {
+        ChatEvent::Sent { text, delivered: 0 } => {
+            format!("[você] {text}  (ninguém conectado recebeu)")
+        }
+        ChatEvent::Sent { text, .. } => format!("[você] {text}"),
+        ChatEvent::Rejected { reason } => format!("(mensagem não enviada: {reason})"),
+        ChatEvent::Received { from, text } => {
+            let name = names.get(from).map_or("alguém", String::as_str);
+            format!("[{name}] {text}")
+        }
+    }
+}
+
+/// Sends what the user typed; reports it as a [`ChatEvent`].
+fn send_chat(text: &str, send: impl FnOnce(&ChatMessage) -> usize) -> ChatEvent {
+    match ChatMessage::text(text) {
+        Ok(message) => {
+            let delivered = send(&message);
+            let ChatMessage::Text { text } = message;
+            ChatEvent::Sent { text, delivered }
+        }
+        Err(err) => ChatEvent::Rejected {
+            reason: match err {
+                harmony_protocol::ChatError::TooLong => format!(
+                    "A mensagem passa de {} caracteres.",
+                    harmony_protocol::MAX_TEXT_CHARS
+                ),
+                _ => "A mensagem está vazia.".into(),
+            },
+        },
+    }
+}
+
+fn received(incoming: ChatIncoming) -> ChatEvent {
+    let ChatMessage::Text { text } = incoming.message;
+    ChatEvent::Received {
+        from: incoming.from,
+        text,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +218,7 @@ pub enum HostEvent {
     /// Connected viewers keep watching; nobody new can join.
     SignalingLost,
     Voice(VoiceEvent),
+    Chat(ChatEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +234,7 @@ pub enum HostEnd {
 pub async fn run_host(
     session: HostSession,
     events: UnboundedSender<HostEvent>,
-    mut controls: UnboundedReceiver<VoiceControl>,
+    mut controls: UnboundedReceiver<SessionControl>,
     stop: impl Future<Output = ()>,
 ) -> Result<HostEnd, SessionError> {
     let emit = |event| {
@@ -169,7 +249,8 @@ pub async fn run_host(
     });
 
     let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
-    let mut sender = Sender::new(session.sender, signaling.clone(), peers_tx)?;
+    let (chat_tx, mut chat) = unbounded_channel::<ChatIncoming>();
+    let mut sender = Sender::new(session.sender, signaling.clone(), peers_tx, chat_tx)?;
     sender.start()?;
     let mut bus = sender
         .pipeline()
@@ -186,14 +267,18 @@ pub async fn run_host(
     let end = loop {
         tokio::select! {
             Some(control) = controls.recv() => match control {
-                VoiceControl::SetMuted(muted) => {
+                SessionControl::SetMuted(muted) => {
                     voice.muted = muted;
                     sender.set_muted(muted);
                     signaling.send(ClientMessage::Mute { muted });
                 }
-                VoiceControl::SetVolume { peer, volume } => sender.set_volume(peer, volume),
-                VoiceControl::SetTransmissionVolume(_) => {}
+                SessionControl::SetVolume { peer, volume } => sender.set_volume(peer, volume),
+                SessionControl::SetTransmissionVolume(_) => {}
+                SessionControl::SendChat(text) => {
+                    emit(HostEvent::Chat(send_chat(&text, |m| sender.send_chat(m))));
+                }
             },
+            Some(incoming) = chat.recv() => emit(HostEvent::Chat(received(incoming))),
             msg = incoming.recv(), if signaling_up => match msg {
                 None if joined && sender.viewer_count() > 0 => {
                     signaling_up = false;
@@ -316,6 +401,7 @@ pub enum ViewerEvent {
         peer: PeerId,
     },
     Voice(VoiceEvent),
+    Chat(ChatEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,7 +453,7 @@ const INTERRUPTION_LIMIT: Duration = Duration::from_secs(10);
 pub async fn run_viewer(
     session: ViewerSession,
     events: UnboundedSender<ViewerEvent>,
-    mut controls: UnboundedReceiver<VoiceControl>,
+    mut controls: UnboundedReceiver<SessionControl>,
     stop: impl Future<Output = ()>,
 ) -> Result<ViewerEnd, SessionError> {
     let room = RoomId::from_link(&session.link)?;
@@ -500,7 +586,7 @@ impl Viewer {
         session: &ViewerSession,
         room: &RoomId,
         server: &str,
-        controls: &mut UnboundedReceiver<VoiceControl>,
+        controls: &mut UnboundedReceiver<SessionControl>,
         mut stop: Pin<&mut S>,
     ) -> Attempt {
         let mut connected = false;
@@ -522,7 +608,7 @@ impl Viewer {
         session: &ViewerSession,
         room: &RoomId,
         server: &str,
-        controls: &mut UnboundedReceiver<VoiceControl>,
+        controls: &mut UnboundedReceiver<SessionControl>,
         mut stop: Pin<&mut S>,
         connected: &mut bool,
     ) -> Result<ViewerEnd, SessionError> {
@@ -561,12 +647,14 @@ impl Viewer {
         };
 
         let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
+        let (chat_tx, mut chat) = unbounded_channel::<ChatIncoming>();
         let mut receiver = Receiver::new(
             host,
             &WebrtcIce::from_servers(&ice_servers),
             &session.receiver,
             signaling.clone(),
             peers_tx,
+            chat_tx,
         )?;
         // Choices made before (or during an earlier attempt) carry over.
         receiver.set_muted(self.voice.muted);
@@ -595,20 +683,24 @@ impl Viewer {
             let give_up_at = interrupted_at.map(|at| at + INTERRUPTION_LIMIT);
             tokio::select! {
                 Some(control) = controls.recv() => match control {
-                    VoiceControl::SetMuted(muted) => {
+                    SessionControl::SetMuted(muted) => {
                         self.voice.muted = muted;
                         receiver.set_muted(muted);
                         signaling.send(ClientMessage::Mute { muted });
                     }
-                    VoiceControl::SetVolume { peer, volume } => {
+                    SessionControl::SetVolume { peer, volume } => {
                         self.volumes.insert(peer, volume);
                         receiver.set_volume(peer, volume);
                     }
-                    VoiceControl::SetTransmissionVolume(volume) => {
+                    SessionControl::SetTransmissionVolume(volume) => {
                         self.transmission_volume = Some(volume);
                         receiver.set_transmission_volume(volume);
                     }
+                    SessionControl::SendChat(text) => {
+                        self.emit(ViewerEvent::Chat(send_chat(&text, |m| receiver.send_chat(m))));
+                    }
                 },
+                Some(incoming) = chat.recv() => self.emit(ViewerEvent::Chat(received(incoming))),
                 msg = incoming.recv(), if signaling_up => match msg {
                     None if *connected => {
                         signaling_up = false;
@@ -759,6 +851,53 @@ mod tests {
             name: name.into(),
             role,
         }
+    }
+
+    #[test]
+    fn chat_sends_only_clean_text() {
+        let mut sent = Vec::new();
+        let event = send_chat("  oi\u{7}  ", |m| {
+            sent.push(m.clone());
+            2
+        });
+        assert_eq!(
+            event,
+            ChatEvent::Sent {
+                text: "oi".into(),
+                delivered: 2
+            }
+        );
+        assert_eq!(sent.len(), 1);
+
+        let event = send_chat("   ", |_| unreachable!("nothing to send"));
+        assert!(matches!(event, ChatEvent::Rejected { .. }));
+        let long = "x".repeat(harmony_protocol::MAX_TEXT_CHARS + 1);
+        let event = send_chat(&long, |_| unreachable!("too long"));
+        assert!(matches!(event, ChatEvent::Rejected { reason } if reason.contains("2000")));
+
+        let names = HashMap::from([(PeerId(7), "Ana".to_owned())]);
+        let line = |event| chat_line(&event, &names);
+        assert_eq!(
+            line(ChatEvent::Received {
+                from: PeerId(7),
+                text: "oi".into()
+            }),
+            "[Ana] oi"
+        );
+        assert_eq!(
+            line(ChatEvent::Received {
+                from: PeerId(8),
+                text: "oi".into()
+            }),
+            "[alguém] oi"
+        );
+        assert!(
+            line(ChatEvent::Sent {
+                text: "oi".into(),
+                delivered: 0
+            })
+            .contains("ninguém")
+        );
     }
 
     #[test]

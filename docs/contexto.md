@@ -7,7 +7,7 @@ Design doc completo (com diagrama, anterior à retirada do player web — este a
 ## O que é
 Harmony é um app desktop para Linux que transmite tela e áudio do sistema para até 4 espectadores, com chat de voz entre todos, direto entre os pares via WebRTC. Quem transmite e quem assiste usam o MESMO app, que abre direto pelo link de convite. Não há player web: todos os participantes usam o app no Linux.
 
-Direção (decisão de 2026-12-08): o Harmony caminha para uma sala no estilo do Discord, mas P2P — até 5 pessoas iguais, com voz, chat de texto com imagens e arquivos, e qualquer uma pode transmitir a tela, inclusive várias ao mesmo tempo. Chega por etapas (v0.4–v0.6, ver Roadmap); até lá vale o modelo atual de um host e espectadores.
+Direção (decisão de 2026-12-08): o Harmony caminha para uma sala no estilo do Discord, mas P2P — até 5 pessoas iguais, com voz, chat de texto com imagens e arquivos, e qualquer uma pode transmitir a tela, inclusive várias ao mesmo tempo. Chega por etapas (v0.4–v0.6, ver Roadmap); até a v0.5 vale o modelo atual de um host e espectadores.
 
 Por que a voz é embutida: a voz recebida é tocada pelo próprio processo do Harmony, e o `audio-patchbay` sempre exclui o PID do Harmony. Assim a voz da chamada nunca entra no stream de áudio do sistema, sem o usuário configurar nada — com um app de voz separado (Discord, Mumble), ele teria de lembrar de excluí-lo.
 
@@ -19,7 +19,7 @@ No Linux, o portal de ScreenCast do Wayland entrega só vídeo. Durante anos o D
 - Áudio: "Sem áudio", "Todo o sistema (exceto Harmony)" ou "Apps específicos". Estéreo, sem eco.
 - Chat de voz entre todos (host + até 4 espectadores): mudo, volume por pessoa, indicador de quem fala. A voz nunca entra no stream de áudio do sistema.
 - Um app só para os dois papéis (Transmitir / Entrar numa sala), aberto pelo esquema `harmony://`.
-- Salas por link de convite; até 5 pessoas (antes da v0.4: host + 4 espectadores); conexão sempre direta entre os computadores (sem relay TURN).
+- Salas por link de convite; até 5 pessoas (antes da v0.5: host + 4 espectadores); conexão sempre direta entre os computadores (sem relay TURN).
 - Chat de texto na sala (v0.4), com imagens e arquivos até 25 MB (v0.6), direto entre os computadores por canal de dados do WebRTC. Só recebe quem está na sala; nada é guardado (sem histórico, nem para quem entra depois).
 - Qualquer participante transmite a tela (v0.5); várias transmissões ao mesmo tempo; cada pessoa escolhe quais assistir (assistir é opcional e só então custa rede e CPU).
 - Fora do escopo: contas, gravação/histórico, mensagens para quem está fora da sala, mais de 5 pessoas por sala, player web/navegador, app para Windows/macOS, controle remoto.
@@ -44,7 +44,7 @@ Entre espectadores: conexões só de voz (malha).
 Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN público só para descobrir o IP público. Mídia nunca passa por servidor algum: sem conexão direta, não há conexão.
 ```
 
-Arquitetura-alvo (v0.4–v0.6, decisão de 2026-12-08):
+Arquitetura-alvo (v0.5–v0.6, decisão de 2026-12-08):
 ```
 SALA = até 5 participantes iguais (quem criou a sala hospeda a sinalização + túnel)
 
@@ -75,7 +75,7 @@ Transmissão (qualquer participante, várias ao mesmo tempo), estrela a partir d
 | Processamento do áudio do sistema | AEC, supressão de ruído e AGC sempre DESLIGADOS |
 | Voz | Opus 48 kHz mono, 32 kbps, `audio-type=voice`, frame 20 ms, FEC e DTX ligados; faixa separada da do áudio do sistema no SDP |
 | Processamento da voz | `webrtcdsp` (AEC, ruído, AGC) com `webrtcechoprobe` na saída de voz |
-| Topologia | Até a v0.4: estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` por espectador, encoder compartilhado) + conexões só de voz entre espectadores (malha). A partir da v0.4/v0.5 (decisão de 2026-12-08): malha permanente entre todos com voz + canal de dados, e uma estrela por transmissão, só com quem escolheu assistir |
+| Topologia | Até a v0.5: estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` por espectador, encoder compartilhado) + conexões só de voz entre espectadores (malha). Desde a v0.4, um canal de dados `chat` em cada uma dessas conexões. A partir da v0.5 (decisão de 2026-12-08): malha permanente entre todos com voz + canal de dados, e uma estrela por transmissão, só com quem escolheu assistir |
 | Chat de texto e mídia | Canal de dados do WebRTC (SCTP sobre DTLS, plugin `sctp`) na conexão da malha, nunca pela sinalização (o chat continua se o servidor cair). Texto chega a todos os conectados; imagens e arquivos até 25 MB em pedaços, com prévia de imagem e salvamento só por clique (nunca abrir automaticamente). Sem histórico guardado |
 | Segurança | DTLS-SRTP (padrão WebRTC); id de sala aleatório de 128 bits |
 | Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1. AppImage antecipado para a v0.3.3 (decisão de 2026-12-07: quem assiste não precisa instalar nada): gerado num Ubuntu 24.04 (`packaging/appimage/`), exige glibc 2.39+; leva GStreamer só com os plugins usados, GTK4/libadwaita e `cloudflared`; usa do sistema glibc, drivers gráficos, `libva` e `libpipewire`; na primeira execução registra o `.desktop` e o `harmony://` em `~/.local/share` apontando para o arquivo |
@@ -111,6 +111,12 @@ Regras (modelo do endpoint `/link` do venmic):
 - Entrar sem microfone é permitido (só ouvir).
 - Controles: mudo (atalho global via portal `GlobalShortcuts` quando houver), volume por pessoa, indicador de quem fala calculado localmente pelo nível, estado de mudo enviado pela sinalização (`mute`).
 - Implementação (`crates/media/src/voice.rs`): faixa de voz com payload type 98 (o áudio do sistema usa 97), o que separa as duas na recepção. Quem oferece a conexão pede um pad `sendrecv` (ou um transceiver `recvonly`, sem microfone); quem responde marca o transceiver da linha de voz como `sendrecv` e pede o pad `sink_<mline>`. O microfone é misturado com silêncio, para a faixa ter dados mesmo sem microfone: o `webrtcbin` só negocia depois que todas as faixas têm caps. Os pipelines usam o relógio do sistema, porque o `pipewiresink` viraria o relógio e só anda quando há som. O estado de mudo é reenviado quando alguém entra (o servidor não guarda `mute`).
+
+## Chat de texto
+- Canal de dados `chat` (ordenado, confiável) em cada conexão que já existe: host↔espectador e espectador↔espectador. Quem oferece a conexão cria o canal antes da primeira oferta (com o `webrtcbin` em READY: em NULL ele recusa o canal), depois de ligar o tratador de `on-negotiation-needed`; quem responde o recebe por `on-data-channel`.
+- Mensagem: JSON com campo `type`; por ora só `{"type":"text","text":"..."}`. Texto de 1 a 2000 caracteres, sem espaços nas pontas e sem caracteres de controle (exceto quebra de linha e tabulação); quem recebe valida de novo e descarta o que não passar. Tipos novos (imagem, arquivo na v0.6) entram em `crates/protocol/src/chat.rs`.
+- Cada participante manda a mensagem direto a todos com canal aberto; nada passa pelo servidor nem fica guardado. Quem entra depois não vê as mensagens anteriores. Se ninguém estava conectado, o app avisa que ninguém recebeu.
+- Implementação: `crates/media/src/chat.rs` (canais por par), `SessionControl::SendChat` e `ChatEvent` em `session.rs`; no app, `apps/desktop/src/chat_panel.rs` (painel lateral com `adw::OverlaySplitView`, texto sem marcação, contador de não lidas). No CLI, cada linha digitada é uma mensagem.
 
 ## Captura de vídeo
 1. Detectar sessão por `XDG_SESSION_TYPE`.
@@ -182,8 +188,8 @@ harmony/
 4. v0.2 — `audio-patchbay` com include/exclude e religação automática; no app, modo de áudio e apps escolhidos podem ser trocados durante a transmissão (a faixa de áudio existe sempre que o patchbay funciona; "Sem áudio" é silêncio, para poder ligar depois sem reconectar).
 5. v0.3 — chat de voz: malha, `webrtcdsp`, saída de voz marcada e excluída do stream, mudo e volume por pessoa.
 6. v0.3.x — AppImage (v0.3.3, antecipado da v1.0); reconexão automática de quem assiste (v0.3.4); encoder compartilhado por transmissão (v0.3.5).
-7. v0.4 — sala de participantes iguais: malha permanente com voz + canal de dados; chat de texto; protocolo sem papéis fixos de host/viewer (exceto quem hospeda a sinalização).
-8. v0.5 — qualquer participante transmite; várias transmissões ao mesmo tempo; escolher quais assistir (uma em destaque).
+7. v0.4 — chat de texto nas conexões que já existem (decisão de 2026-12-08: a topologia atual já liga todos a todos — host a cada espectador, espectadores entre si —, então o chat não precisa esperar a troca de papéis; custo: a conexão host↔espectador ainda carrega vídeo, e só deixa de carregar na v0.5).
+8. v0.5 — sala de participantes iguais: protocolo sem papéis fixos de host/viewer (exceto quem hospeda a sinalização), malha permanente com voz + chat, e transmissão separada da malha; qualquer participante transmite; várias transmissões ao mesmo tempo; escolher quais assistir (uma em destaque).
 9. v0.6 — imagens (com prévia) e arquivos até 25 MB no chat.
 10. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas de até 5 pessoas, Flatpak (o AppImage veio antes, na v0.3.3; o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
 11. Depois da v1.0 — sala fixa sem link novo a cada vez (ponto de encontro estável); histórico local opcional.

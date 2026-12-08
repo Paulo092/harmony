@@ -18,8 +18,10 @@ use gst_webrtc::WebRTCSDPType;
 use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::client::SignalingSender;
-use harmony_protocol::{PeerId, ServerMessage};
+use harmony_protocol::{ChatMessage, PeerId, ServerMessage};
+use tokio::sync::mpsc::UnboundedSender;
 
+use crate::chat::{Chat, ChatIncoming};
 use crate::ice::WebrtcIce;
 use crate::util::{discard, make, make_with, remove_bin};
 use crate::voice::{Microphone, Voice, is_voice, voice_mline};
@@ -62,6 +64,7 @@ pub struct Receiver {
     signaling: SignalingSender,
     events: PeerEvents,
     voice: Arc<Voice>,
+    chat: Arc<Chat>,
     voice_peers: HashMap<PeerId, VoicePeer>,
     /// The caller's video sink, handed back by [`Receiver::stop`].
     video_sink: Option<gst::Element>,
@@ -74,11 +77,15 @@ impl Receiver {
         config: &ReceiverConfig,
         signaling: SignalingSender,
         events: PeerEvents,
+        chat: UnboundedSender<ChatIncoming>,
     ) -> Result<Self, MediaError> {
         let pipeline = gst::Pipeline::with_name("harmony-recv");
         let webrtc = make_webrtcbin(config.latency_ms, ice)?;
         pipeline.add(&webrtc)?;
         peer::connect_ice(&webrtc, host, signaling.clone(), events.clone());
+        // The host offers, and opens the chat channel.
+        let chat = Chat::new(chat);
+        chat.accept(host, &webrtc);
         let voice = Arc::new(Voice::new(&pipeline, &config.microphone)?);
 
         let weak = pipeline.downgrade();
@@ -107,6 +114,7 @@ impl Receiver {
             signaling,
             events,
             voice,
+            chat,
             voice_peers: HashMap::new(),
             video_sink: config.video_sink.clone(),
         })
@@ -134,6 +142,11 @@ impl Receiver {
                 tracing::warn!("cannot take the video sink back: {err}");
             }
         }
+    }
+
+    /// Sends a chat message to everyone connected; returns how many got it.
+    pub fn send_chat(&self, message: &ChatMessage) -> usize {
+        self.chat.send(message)
     }
 
     pub fn has_microphone(&self) -> bool {
@@ -277,9 +290,14 @@ impl Receiver {
         );
 
         let input = if offer {
+            // Listen first: without a microphone, opening the chat channel
+            // asks for the offer right away. And open it before the bin
+            // starts, so the offer includes it.
             peer::offer_on_negotiation(&webrtc, peer_id, self.signaling.clone());
+            self.chat.open(peer_id, &webrtc);
             self.voice.offer_track(&bin, &webrtc)?
         } else {
+            self.chat.accept(peer_id, &webrtc);
             None
         };
         self.pipeline.add(&bin)?;
@@ -306,6 +324,7 @@ impl Receiver {
             return;
         };
         self.voice.stop(peer_id);
+        self.chat.remove(peer_id);
         remove_bin(voice_peer.bin, voice_peer.tee_pad.into_iter().collect());
     }
 }

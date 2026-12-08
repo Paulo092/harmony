@@ -2,7 +2,9 @@
 
 use clap::{Parser, ValueEnum};
 use harmony_media::receiver::ReceiverConfig;
-use harmony_media::session::{ViewerEnd, ViewerEvent, ViewerSession, run_viewer};
+use harmony_media::session::{
+    ViewerEnd, ViewerEvent, ViewerSession, chat_from_stdin, chat_line, run_viewer,
+};
 use harmony_media::voice::Microphone;
 use tracing_subscriber::EnvFilter;
 
@@ -52,20 +54,27 @@ async fn main() -> anyhow::Result<()> {
 
     let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut names = std::collections::HashMap::new();
         while let Some(event) = events.recv().await {
             match event {
-                ViewerEvent::Joined { host_name, .. } => {
-                    println!("Entrou na sala de {host_name}. Conectando...")
+                ViewerEvent::Joined { host, host_name } => {
+                    println!("Entrou na sala de {host_name}. Conectando...");
+                    println!("(Para conversar no chat, digite e tecle Enter.)");
+                    names.insert(host, host_name);
                 }
                 ViewerEvent::Connected => println!("Conectado direto a quem transmite."),
                 ViewerEvent::Reconnecting => {
                     println!("A conexão caiu. Entrando de novo na sala...")
                 }
-                ViewerEvent::PeerJoined { name, .. } => println!("{name} está na sala."),
+                ViewerEvent::PeerJoined { peer, name } => {
+                    println!("{name} está na sala.");
+                    names.insert(peer, name);
+                }
                 ViewerEvent::Interrupted
                 | ViewerEvent::SignalingLost
                 | ViewerEvent::PeerLeft { .. } => {}
                 ViewerEvent::Voice(event) => tracing::info!(?event, "voice"),
+                ViewerEvent::Chat(event) => println!("{}", chat_line(&event, &names)),
             }
         }
     });
@@ -85,7 +94,8 @@ async fn main() -> anyhow::Result<()> {
             },
         },
     };
-    let (_controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (controls, controls_rx) = tokio::sync::mpsc::unbounded_channel();
+    chat_from_stdin(controls);
     let end = run_viewer(session, events_tx, controls_rx, async {
         let _ = tokio::signal::ctrl_c().await;
     })

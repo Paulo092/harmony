@@ -7,7 +7,7 @@ use harmony_audio_patchbay::{AppKey, Rules};
 use harmony_capture::{CaptureError, PortalCapture, SessionKind};
 use harmony_media::encoder::H264Encoder;
 use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
-use harmony_media::session::{HostEnd, HostEvent, HostSession, VoiceControl, run_host};
+use harmony_media::session::{HostEnd, HostEvent, HostSession, SessionControl, run_host};
 use harmony_media::system_audio::SystemAudio;
 use harmony_media::voice::Microphone;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -63,7 +63,7 @@ pub struct HostHandle {
     /// Which apps are heard, changed mid-transmission.
     pub audio: UnboundedSender<AudioChoice>,
     /// Mute and voice volumes.
-    pub voice: UnboundedSender<VoiceControl>,
+    pub voice: UnboundedSender<SessionControl>,
 }
 
 /// Starts the session in the background.
@@ -92,7 +92,7 @@ async fn run(
     ui: &UnboundedSender<HostUpdate>,
     mut stop: oneshot::Receiver<()>,
     mut audio_changes: UnboundedReceiver<AudioChoice>,
-    voice: UnboundedReceiver<VoiceControl>,
+    voice: UnboundedReceiver<SessionControl>,
 ) -> anyhow::Result<HostEnd> {
     let _ = ui.send(HostUpdate::Status(
         "Escolha o que transmitir no diálogo do sistema. Enquanto isso, a sala está sendo aberta na internet…",

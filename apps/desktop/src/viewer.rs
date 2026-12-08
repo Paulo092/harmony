@@ -4,7 +4,7 @@
 use harmony_media::gst;
 use harmony_media::receiver::ReceiverConfig;
 use harmony_media::session::{
-    SessionError, ViewerEnd, ViewerEvent, ViewerSession, VoiceControl, run_viewer,
+    SessionControl, SessionError, ViewerEnd, ViewerEvent, ViewerSession, run_viewer,
 };
 use harmony_media::voice::Microphone;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -23,7 +23,7 @@ pub struct ViewerHandle {
     /// Send (or drop) to stop.
     pub stop: oneshot::Sender<()>,
     /// Mute, voice and transmission volumes.
-    pub voice: UnboundedSender<VoiceControl>,
+    pub voice: UnboundedSender<SessionControl>,
 }
 
 /// Starts watching in the background.

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use harmony_media::session::{VoiceControl, VoiceEvent};
+use harmony_media::session::{SessionControl, VoiceEvent};
 use harmony_media::voice::Speaker;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::UnboundedSender;
@@ -32,7 +32,7 @@ pub struct VoicePanel {
     has_mic: bool,
     nobody: adw::ActionRow,
     rows: Rc<RefCell<BTreeMap<PeerId, Person>>>,
-    controls: UnboundedSender<VoiceControl>,
+    controls: UnboundedSender<SessionControl>,
 }
 
 impl VoicePanel {
@@ -41,7 +41,7 @@ impl VoicePanel {
         people_title: &str,
         nobody: &str,
         has_mic: bool,
-        controls: UnboundedSender<VoiceControl>,
+        controls: UnboundedSender<SessionControl>,
     ) -> Self {
         let mic = adw::SwitchRow::builder()
             .title("Seu microfone")
@@ -64,7 +64,7 @@ impl VoicePanel {
                 if !row.is_sensitive() {
                     return;
                 }
-                let _ = controls.send(VoiceControl::SetMuted(!row.is_active()));
+                let _ = controls.send(SessionControl::SetMuted(!row.is_active()));
                 if !row.is_active() {
                     row.set_subtitle("Desligado: ninguém ouve você");
                 }
@@ -112,7 +112,7 @@ impl VoicePanel {
         volume.connect_value_changed({
             let controls = self.controls.clone();
             move |scale| {
-                let _ = controls.send(VoiceControl::SetVolume {
+                let _ = controls.send(SessionControl::SetVolume {
                     peer,
                     volume: scale.value(),
                 });

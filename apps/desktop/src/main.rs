@@ -5,6 +5,7 @@
 //! GStreamer elements found (diagnostics, also for the AppImage).
 
 mod appimage;
+mod chat_panel;
 mod host;
 mod relay;
 mod viewer;
