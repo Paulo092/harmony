@@ -736,11 +736,17 @@ fn video_page(
         let ui = ui.clone();
         let page = page.clone();
         async move {
+            // Back in the room after a drop, until the video returns.
+            let mut reconnecting = false;
             while let Some(update) = rx.recv().await {
                 match update {
                     ViewerUpdate::Event(ViewerEvent::Joined { host, host_name }) => {
                         page.set_title(&format!("Tela de {host_name}"));
-                        status.set_label(&format!("Conectando a {host_name}…"));
+                        status.set_label(&if reconnecting {
+                            format!("Reconectando a {host_name}…")
+                        } else {
+                            format!("Conectando a {host_name}…")
+                        });
                         voice.add(host, &format!("{host_name} (transmitindo)"));
                     }
                     ViewerUpdate::Event(ViewerEvent::PeerJoined { peer, name }) => {
@@ -748,9 +754,17 @@ fn video_page(
                     }
                     ViewerUpdate::Event(ViewerEvent::PeerLeft { peer }) => voice.remove(peer),
                     ViewerUpdate::Event(ViewerEvent::Voice(event)) => voice.update(&event),
-                    ViewerUpdate::Event(ViewerEvent::Connected) => status.set_visible(false),
+                    ViewerUpdate::Event(ViewerEvent::Connected) => {
+                        reconnecting = false;
+                        status.set_visible(false);
+                    }
                     ViewerUpdate::Event(ViewerEvent::Interrupted) => {
                         status.set_label("Conexão instável…");
+                        status.set_visible(true);
+                    }
+                    ViewerUpdate::Event(ViewerEvent::Reconnecting) => {
+                        reconnecting = true;
+                        status.set_label("A conexão caiu. Reconectando…");
                         status.set_visible(true);
                     }
                     ViewerUpdate::Event(ViewerEvent::SignalingLost) => {}
@@ -769,7 +783,9 @@ fn video_page(
                             Ok(ViewerEnd::ConnectionLost) => {
                                 ui.error(
                                     "Conexão perdida",
-                                    "A conexão direta com quem transmite caiu.",
+                                    "A conexão direta com quem transmite caiu e não voltou \
+                                     em 2 minutos. Se quem transmite ainda estiver no ar, \
+                                     entre de novo pelo mesmo link.",
                                 );
                             }
                             Ok(_) => {}

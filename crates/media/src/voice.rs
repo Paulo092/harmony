@@ -306,11 +306,22 @@ impl Voice {
                 gst::PadProbeReturn::Drop
             });
         }
+        // Detach from the mixer before stopping the chain. A buffer may be
+        // waiting inside the mixer (it falls behind after the process was
+        // frozen, e.g. by a suspend), holding the chain's streaming thread;
+        // setting the chain to NULL first would wait for it, for minutes.
+        // Releasing the pad flushes it, which lets that thread go; the drop
+        // probe keeps anything still on its way from hitting an unlinked pad.
+        if let Some(out) = playback.elements.last().and_then(|e| e.static_pad("src")) {
+            out.add_probe(gst::PadProbeType::DATA_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Drop
+            });
+        }
+        self.mixer.release_request_pad(&playback.mixer_pad);
         for element in &playback.elements {
             let _ = element.set_state(gst::State::Null);
         }
         let _ = self.pipeline.remove_many(&playback.elements);
-        self.mixer.release_request_pad(&playback.mixer_pad);
     }
 }
 
@@ -498,6 +509,14 @@ pub struct SpeakingTracker {
 
 impl SpeakingTracker {
     /// Returns `Some((speaker, speaking))` when someone starts or stops.
+    /// Forgets everyone; returns who was speaking (now silent).
+    pub fn quiet_all(&mut self) -> Vec<Speaker> {
+        self.state
+            .drain()
+            .filter_map(|(who, (speaking, _))| speaking.then_some(who))
+            .collect()
+    }
+
     pub fn update(&mut self, msg: &gst::Message) -> Option<(Speaker, bool)> {
         let gst::MessageView::Element(element) = msg.view() else {
             return None;

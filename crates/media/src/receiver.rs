@@ -63,6 +63,8 @@ pub struct Receiver {
     events: PeerEvents,
     voice: Arc<Voice>,
     voice_peers: HashMap<PeerId, VoicePeer>,
+    /// The caller's video sink, handed back by [`Receiver::stop`].
+    video_sink: Option<gst::Element>,
 }
 
 impl Receiver {
@@ -82,9 +84,13 @@ impl Receiver {
         let weak = pipeline.downgrade();
         // Taken by the first video stream; later ones fall back to autovideosink.
         let video_sink = Mutex::new(config.video_sink.clone());
-        let host_voice = voice.clone();
+        // Weak: the closure lives inside the pipeline, which `Voice` holds.
+        let host_voice = Arc::downgrade(&voice);
         webrtc.connect_pad_added(move |_, pad| {
             let Some(pipeline) = weak.upgrade() else {
+                return;
+            };
+            let Some(host_voice) = host_voice.upgrade() else {
                 return;
             };
             if let Err(err) = decode_stream(&pipeline, pad, &video_sink, &host_voice, host) {
@@ -102,6 +108,7 @@ impl Receiver {
             events,
             voice,
             voice_peers: HashMap::new(),
+            video_sink: config.video_sink.clone(),
         })
     }
 
@@ -114,8 +121,19 @@ impl Receiver {
         Ok(())
     }
 
+    /// Stops the pipeline and takes the caller's video sink out of it, so
+    /// the same sink (and the window showing it) can serve a new receiver.
     pub fn stop(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Some(sink) = &self.video_sink {
+            let ours = sink
+                .parent()
+                .is_some_and(|parent| &parent == self.pipeline.upcast_ref::<gst::Object>());
+            // Removing also unlinks it from the decoder chain.
+            if ours && let Err(err) = self.pipeline.remove(sink) {
+                tracing::warn!("cannot take the video sink back: {err}");
+            }
+        }
     }
 
     pub fn has_microphone(&self) -> bool {
@@ -228,7 +246,7 @@ impl Receiver {
         let webrtc = make_webrtcbin(self.latency_ms, &self.ice)?;
         bin.add(&webrtc)?;
 
-        let voice = self.voice.clone();
+        let voice = Arc::downgrade(&self.voice);
         let weak_bin = bin.downgrade();
         webrtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
@@ -236,7 +254,10 @@ impl Receiver {
             }
             let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
             let result = if is_voice(&caps) {
-                voice.play(peer_id, pad)
+                match voice.upgrade() {
+                    Some(voice) => voice.play(peer_id, pad),
+                    None => Ok(()),
+                }
             } else {
                 tracing::warn!(%caps, "discarding unexpected stream from a viewer");
                 match weak_bin.upgrade() {

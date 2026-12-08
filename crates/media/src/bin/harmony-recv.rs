@@ -58,6 +58,9 @@ async fn main() -> anyhow::Result<()> {
                     println!("Entrou na sala de {host_name}. Conectando...")
                 }
                 ViewerEvent::Connected => println!("Conectado direto a quem transmite."),
+                ViewerEvent::Reconnecting => {
+                    println!("A conexão caiu. Entrando de novo na sala...")
+                }
                 ViewerEvent::PeerJoined { name, .. } => println!("{name} está na sala."),
                 ViewerEvent::Interrupted
                 | ViewerEvent::SignalingLost

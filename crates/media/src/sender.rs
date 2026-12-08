@@ -230,7 +230,8 @@ impl Sender {
 
         let voice_input = self.voice.offer_track(&bin, &webrtc)?;
         // The viewer's voice; nothing else is expected from a viewer.
-        let voice = self.voice.clone();
+        // Weak: the closure lives inside the pipeline, which `Voice` holds.
+        let voice = Arc::downgrade(&self.voice);
         let weak_bin = bin.downgrade();
         webrtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
@@ -238,7 +239,10 @@ impl Sender {
             }
             let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
             let result = if is_voice(&caps) {
-                voice.play(peer_id, pad)
+                match voice.upgrade() {
+                    Some(voice) => voice.play(peer_id, pad),
+                    None => Ok(()),
+                }
             } else {
                 tracing::warn!(%caps, "discarding unexpected stream from a viewer");
                 match weak_bin.upgrade() {

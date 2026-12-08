@@ -4,7 +4,7 @@ Transmissão de tela para Linux, **com o áudio do sistema**, direto entre os co
 
 Quem transmite e quem assiste usam o mesmo app. A tela e o som vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.3.3, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.3.4, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -26,6 +26,7 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Vídeo em H.264, por hardware quando disponível (VA-API, NVENC), senão x264. Áudio em Opus estéreo, 128 kbps.
 - Chat de voz entre todos (quem transmite e quem assiste): cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
 - Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão continua.
+- Reconexão automática: se a conexão de quem assiste cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem transmite continuar no ar.
 
 ## Limitações
 
@@ -169,5 +170,6 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.2: escolha dos apps cujo som entra na transmissão, com troca durante a transmissão
 - [x] v0.3: chat de voz entre todos (mudo, volume por pessoa, quem está falando)
 - [x] v0.3.3: AppImage (antecipado da v1.0)
+- [x] v0.3.4: reconexão automática de quem assiste
 - [ ] v1.0: app completo, até 4 espectadores, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

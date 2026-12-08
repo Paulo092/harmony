@@ -18,13 +18,25 @@ pub enum ClientError {
 /// Sends messages to the server. Cheap to clone and usable from any thread,
 /// including GStreamer streaming threads.
 #[derive(Debug, Clone)]
-pub struct SignalingSender(mpsc::UnboundedSender<ClientMessage>);
+pub struct SignalingSender(mpsc::UnboundedSender<Outgoing>);
+
+#[derive(Debug)]
+enum Outgoing {
+    Message(ClientMessage),
+    Close,
+}
 
 impl SignalingSender {
     /// Queues a message. Dropped silently once the connection is gone; the
     /// receiver side reports the disconnection.
     pub fn send(&self, msg: ClientMessage) {
-        let _ = self.0.send(msg);
+        let _ = self.0.send(Outgoing::Message(msg));
+    }
+
+    /// Closes the connection after the queued messages, even while clones
+    /// are still around; the server then sees us leave the room.
+    pub fn close(&self) {
+        let _ = self.0.send(Outgoing::Close);
     }
 }
 
@@ -64,11 +76,11 @@ pub async fn connect(url: &str) -> Result<(SignalingSender, SignalingReceiver), 
         }
     };
     let (mut sink, mut stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientMessage>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (in_tx, in_rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        while let Some(Outgoing::Message(msg)) = out_rx.recv().await {
             let Ok(json) = serde_json::to_string(&msg) else {
                 continue;
             };

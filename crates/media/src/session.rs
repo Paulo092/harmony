@@ -10,18 +10,21 @@
 //! the direct connection itself ends (ICE `Failed`, ~30 s after the other
 //! side vanishes) or when asked to stop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use gst::prelude::*;
 use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError};
 use harmony_protocol::{
-    ClientMessage, ErrorCode, PeerId, Role, RoomId, RoomIdError, ServerMessage,
-    signaling_url_from_invite,
+    ClientMessage, ErrorCode, PeerId, PeerInfo as RoomPeer, Role, RoomId, RoomIdError,
+    ServerMessage, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, sleep_until};
 
 use crate::ice::WebrtcIce;
 use crate::receiver::{Receiver, ReceiverConfig};
@@ -298,6 +301,9 @@ pub enum ViewerEvent {
     Interrupted,
     /// The transmission continues over the direct connection.
     SignalingLost,
+    /// The connection to the host dropped; joining the room again. `Joined`
+    /// and `Connected` follow when it works.
+    Reconnecting,
     /// Another viewer is in the room (already there, or just arrived).
     PeerJoined {
         peer: PeerId,
@@ -316,7 +322,8 @@ pub enum ViewerEnd {
     RoomClosed {
         reason: String,
     },
-    /// The direct connection to the host is gone.
+    /// The direct connection to the host is gone (and, if it had opened,
+    /// did not come back within [`RECONNECT_WINDOW`]).
     ConnectionLost,
     /// The direct connection to the host never opened: a network on one
     /// side blocks P2P (no TURN relay to fall back on).
@@ -334,164 +341,353 @@ pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_SIGNALING_URL.into())
 }
 
+/// How long a viewer keeps trying to get back into the room after the direct
+/// connection drops (network change, router restart…), counted from the drop.
+pub const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
+/// Pauses between attempts to get back in.
+const RECONNECT_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+];
+/// An interruption this long counts as a drop, instead of waiting the ~30 s
+/// ICE takes to declare the connection failed.
+const INTERRUPTION_LIMIT: Duration = Duration::from_secs(10);
+
 /// Joins the room in `session.link` and plays the host's screen and audio
 /// until `stop` resolves or the transmission ends.
+///
+/// Once connected, a dropped connection is not the end: the viewer joins the
+/// room again (new offer, new addresses, so a changed IP is fine) for up to
+/// [`RECONNECT_WINDOW`], reporting [`ViewerEvent::Reconnecting`]. The video
+/// sink, mute state and volumes carry over.
 pub async fn run_viewer(
     session: ViewerSession,
     events: UnboundedSender<ViewerEvent>,
     mut controls: UnboundedReceiver<VoiceControl>,
     stop: impl Future<Output = ()>,
 ) -> Result<ViewerEnd, SessionError> {
-    let emit = |event| {
-        let _ = events.send(event);
-    };
     let room = RoomId::from_link(&session.link)?;
     let server = signaling_url_for(&session.link, session.server.as_deref());
     tracing::info!(%server, "signaling server");
+    tokio::pin!(stop);
 
-    let (signaling, mut incoming) = client::connect(&server).await?;
-    signaling.send(ClientMessage::Join {
-        room,
-        role: Role::Viewer,
-        name: session.name.clone(),
-    });
+    let mut viewer = Viewer {
+        events,
+        voice: VoiceState::new(),
+        transmission_volume: None,
+        volumes: HashMap::new(),
+        known: HashSet::new(),
+    };
+    // When the connection dropped, while trying to get back in.
+    let mut dropped_at: Option<Instant> = None;
+    let mut pauses = RECONNECT_PAUSES.iter().copied();
+    loop {
+        let attempt = viewer
+            .attempt(&session, &room, &server, &mut controls, stop.as_mut())
+            .await;
+        if attempt.connected {
+            dropped_at = None;
+            pauses = RECONNECT_PAUSES.iter().copied();
+        }
+        let ever_connected = attempt.connected || dropped_at.is_some();
+        if !(ever_connected && worth_retrying(&attempt.result)) {
+            return attempt.result;
+        }
+        let dropped = *dropped_at.get_or_insert_with(Instant::now);
+        if dropped.elapsed() >= RECONNECT_WINDOW {
+            tracing::warn!("could not get back into the room");
+            return match attempt.result {
+                Ok(ViewerEnd::Unreachable) => Ok(ViewerEnd::Unreachable),
+                _ => Ok(ViewerEnd::ConnectionLost),
+            };
+        }
+        match &attempt.result {
+            Ok(end) => tracing::warn!(?end, "connection to the host dropped; joining again"),
+            Err(err) => tracing::warn!("could not get back into the room yet: {err}"),
+        }
+        viewer.emit(ViewerEvent::Reconnecting);
+        for who in viewer.voice.speaking.quiet_all() {
+            viewer.emit(ViewerEvent::Voice(VoiceEvent::Speaking {
+                who,
+                speaking: false,
+            }));
+        }
+        let pause = pauses.next().unwrap_or(RECONNECT_PAUSES[2]);
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
+        }
+    }
+}
 
-    let (host, ice_servers) = match incoming.recv().await {
-        Some(ServerMessage::Joined {
-            peers, ice_servers, ..
-        }) => {
-            let host = peers
-                .iter()
-                .find(|p| p.role == Role::Host)
-                .ok_or(SessionError::NoHost)?;
-            tracing::info!(host = %host.name, "joined room");
-            emit(ViewerEvent::Joined {
-                host: host.peer_id,
-                host_name: host.name.clone(),
-            });
-            for other in peers.iter().filter(|p| p.role == Role::Viewer) {
-                emit(ViewerEvent::PeerJoined {
+/// Whether a session that had connected before should try to join again
+/// after ending this way.
+fn worth_retrying(result: &Result<ViewerEnd, SessionError>) -> bool {
+    match result {
+        Ok(end) => matches!(end, ViewerEnd::ConnectionLost | ViewerEnd::Unreachable),
+        // The network or the tunnel is not back yet; or our old self still
+        // holds a place in a full room until the server notices it is gone.
+        Err(err) => matches!(
+            err,
+            SessionError::Signaling(_)
+                | SessionError::SignalingClosed
+                | SessionError::Refused {
+                    code: ErrorCode::RoomFull,
+                    ..
+                }
+        ),
+    }
+}
+
+/// What a viewer keeps between attempts.
+struct Viewer {
+    events: UnboundedSender<ViewerEvent>,
+    voice: VoiceState,
+    transmission_volume: Option<f64>,
+    volumes: HashMap<PeerId, f64>,
+    /// Everyone reported to the caller as in the room (host included).
+    known: HashSet<PeerId>,
+}
+
+struct Attempt {
+    result: Result<ViewerEnd, SessionError>,
+    /// The direct connection to the host opened during this attempt.
+    connected: bool,
+}
+
+impl Viewer {
+    fn emit(&self, event: ViewerEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Reports who is in the room after (re)joining: newcomers join, the
+    /// ones gone while we were away leave.
+    fn sync_people(&mut self, host: PeerId, host_name: &str, peers: &[RoomPeer]) {
+        self.emit(ViewerEvent::Joined {
+            host,
+            host_name: host_name.to_owned(),
+        });
+        let present: HashSet<PeerId> = peers.iter().map(|p| p.peer_id).collect();
+        for gone in self.known.difference(&present).copied().collect::<Vec<_>>() {
+            self.known.remove(&gone);
+            self.emit(ViewerEvent::PeerLeft { peer: gone });
+        }
+        self.known.insert(host);
+        for other in peers.iter().filter(|p| p.role == Role::Viewer) {
+            if self.known.insert(other.peer_id) {
+                self.emit(ViewerEvent::PeerJoined {
                     peer: other.peer_id,
                     name: other.name.clone(),
                 });
             }
-            (host.peer_id, ice_servers)
         }
-        Some(ServerMessage::Error { code, message }) => {
-            return Err(SessionError::Refused { code, message });
+    }
+
+    fn left(&mut self, peer: PeerId) {
+        self.voice.speaking.forget(peer);
+        if self.known.remove(&peer) {
+            self.emit(ViewerEvent::PeerLeft { peer });
         }
-        None => return Err(SessionError::SignalingClosed),
-        Some(_) => return Err(SessionError::UnexpectedReply),
-    };
+    }
 
-    let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
-    let mut receiver = Receiver::new(
-        host,
-        &WebrtcIce::from_servers(&ice_servers),
-        &session.receiver,
-        signaling.clone(),
-        peers_tx,
-    )?;
-    receiver.start()?;
-    let mut bus = receiver
-        .pipeline()
-        .bus()
-        .ok_or_else(|| SessionError::Pipeline("pipeline has no bus".into()))?
-        .stream();
-    tokio::pin!(stop);
+    /// One stay in the room: join, watch, and end when the connection does.
+    async fn attempt<S: Future<Output = ()>>(
+        &mut self,
+        session: &ViewerSession,
+        room: &RoomId,
+        server: &str,
+        controls: &mut UnboundedReceiver<VoiceControl>,
+        mut stop: Pin<&mut S>,
+    ) -> Attempt {
+        let mut connected = false;
+        let result = self
+            .watch(
+                session,
+                room,
+                server,
+                controls,
+                stop.as_mut(),
+                &mut connected,
+            )
+            .await;
+        Attempt { result, connected }
+    }
 
-    let mut signaling_up = true;
-    // `connected`: ever connected; `link_up`: connected right now.
-    let mut connected = false;
-    let mut link_up = false;
-    let mut voice = VoiceState::new();
-    let end = loop {
-        tokio::select! {
-            Some(control) = controls.recv() => match control {
-                VoiceControl::SetMuted(muted) => {
-                    voice.muted = muted;
-                    receiver.set_muted(muted);
-                    signaling.send(ClientMessage::Mute { muted });
-                }
-                VoiceControl::SetVolume { peer, volume } => receiver.set_volume(peer, volume),
-                VoiceControl::SetTransmissionVolume(volume) => {
-                    receiver.set_transmission_volume(volume);
-                }
-            },
-            msg = incoming.recv(), if signaling_up => match msg {
-                None if connected => {
-                    signaling_up = false;
-                    tracing::warn!("signaling server gone; the transmission continues (direct connection)");
-                    emit(ViewerEvent::SignalingLost);
-                }
-                None => break Err(SessionError::SignalingClosed),
-                Some(ServerMessage::RoomClosed { reason }) => break Ok(ViewerEnd::RoomClosed { reason }),
-                Some(ServerMessage::Error { code, message }) => {
-                    tracing::warn!(?code, "server error: {message}");
-                }
-                Some(ServerMessage::Mute { from, muted }) => {
-                    emit(ViewerEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
-                }
-                Some(other) => {
-                    match &other {
-                        ServerMessage::PeerJoined { peer_id, name } => {
-                            emit(ViewerEvent::PeerJoined { peer: *peer_id, name: name.clone() });
-                            voice.greet(&signaling);
+    async fn watch<S: Future<Output = ()>>(
+        &mut self,
+        session: &ViewerSession,
+        room: &RoomId,
+        server: &str,
+        controls: &mut UnboundedReceiver<VoiceControl>,
+        mut stop: Pin<&mut S>,
+        connected: &mut bool,
+    ) -> Result<ViewerEnd, SessionError> {
+        let (signaling, mut incoming) = tokio::select! {
+            result = client::connect(server) => result?,
+            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
+        };
+        signaling.send(ClientMessage::Join {
+            room: room.clone(),
+            role: Role::Viewer,
+            name: session.name.clone(),
+        });
+
+        let joined = tokio::select! {
+            msg = incoming.recv() => msg,
+            () = stop.as_mut() => return Ok(ViewerEnd::Stopped),
+        };
+        let (host, ice_servers) = match joined {
+            Some(ServerMessage::Joined {
+                peers, ice_servers, ..
+            }) => {
+                let host = peers
+                    .iter()
+                    .find(|p| p.role == Role::Host)
+                    .ok_or(SessionError::NoHost)?;
+                tracing::info!(host = %host.name, "joined room");
+                let (host_id, host_name) = (host.peer_id, host.name.clone());
+                self.sync_people(host_id, &host_name, &peers);
+                (host_id, ice_servers)
+            }
+            Some(ServerMessage::Error { code, message }) => {
+                return Err(SessionError::Refused { code, message });
+            }
+            None => return Err(SessionError::SignalingClosed),
+            Some(_) => return Err(SessionError::UnexpectedReply),
+        };
+
+        let (peers_tx, mut peers) = unbounded_channel::<PeerEvent>();
+        let mut receiver = Receiver::new(
+            host,
+            &WebrtcIce::from_servers(&ice_servers),
+            &session.receiver,
+            signaling.clone(),
+            peers_tx,
+        )?;
+        // Choices made before (or during an earlier attempt) carry over.
+        receiver.set_muted(self.voice.muted);
+        if let Some(volume) = self.transmission_volume {
+            receiver.set_transmission_volume(volume);
+        }
+        for (peer, volume) in &self.volumes {
+            receiver.set_volume(*peer, *volume);
+        }
+        self.voice.greet(&signaling);
+        if let Err(err) = receiver.start() {
+            receiver.stop();
+            return Err(err.into());
+        }
+        let mut bus = receiver
+            .pipeline()
+            .bus()
+            .ok_or_else(|| SessionError::Pipeline("pipeline has no bus".into()))?
+            .stream();
+
+        let mut signaling_up = true;
+        // Connected right now (`connected`: at any point of this attempt).
+        let mut link_up = false;
+        let mut interrupted_at: Option<Instant> = None;
+        let end = loop {
+            let give_up_at = interrupted_at.map(|at| at + INTERRUPTION_LIMIT);
+            tokio::select! {
+                Some(control) = controls.recv() => match control {
+                    VoiceControl::SetMuted(muted) => {
+                        self.voice.muted = muted;
+                        receiver.set_muted(muted);
+                        signaling.send(ClientMessage::Mute { muted });
+                    }
+                    VoiceControl::SetVolume { peer, volume } => {
+                        self.volumes.insert(peer, volume);
+                        receiver.set_volume(peer, volume);
+                    }
+                    VoiceControl::SetTransmissionVolume(volume) => {
+                        self.transmission_volume = Some(volume);
+                        receiver.set_transmission_volume(volume);
+                    }
+                },
+                msg = incoming.recv(), if signaling_up => match msg {
+                    None if *connected => {
+                        signaling_up = false;
+                        tracing::warn!("signaling server gone; the transmission continues (direct connection)");
+                        self.emit(ViewerEvent::SignalingLost);
+                    }
+                    None => break Err(SessionError::SignalingClosed),
+                    Some(ServerMessage::RoomClosed { reason }) => break Ok(ViewerEnd::RoomClosed { reason }),
+                    Some(ServerMessage::Error { code, message }) => {
+                        tracing::warn!(?code, "server error: {message}");
+                    }
+                    Some(ServerMessage::Mute { from, muted }) => {
+                        self.emit(ViewerEvent::Voice(VoiceEvent::Muted { peer: from, muted }));
+                    }
+                    Some(other) => {
+                        match &other {
+                            ServerMessage::PeerJoined { peer_id, name } => {
+                                if self.known.insert(*peer_id) {
+                                    self.emit(ViewerEvent::PeerJoined { peer: *peer_id, name: name.clone() });
+                                }
+                                self.voice.greet(&signaling);
+                            }
+                            ServerMessage::PeerLeft { peer_id, .. } => self.left(*peer_id),
+                            _ => {}
                         }
-                        ServerMessage::PeerLeft { peer_id, .. } => {
-                            voice.speaking.forget(*peer_id);
-                            emit(ViewerEvent::PeerLeft { peer: *peer_id });
+                        if let Err(err) = receiver.handle(&other) {
+                            tracing::warn!("{err}");
                         }
-                        _ => {}
                     }
-                    if let Err(err) = receiver.handle(&other) {
-                        tracing::warn!("{err}");
+                },
+                Some(PeerEvent { peer, link }) = peers.recv() => match link {
+                    // Voice-only connections to other viewers.
+                    _ if peer != host => {
+                        if link == PeerLink::Failed {
+                            tracing::info!(%peer, "voice connection with a viewer lost");
+                            receiver.remove_voice_peer(peer);
+                            self.left(peer);
+                        }
                     }
-                }
-            },
-            Some(PeerEvent { peer, link }) = peers.recv() => match link {
-                // Voice-only connections to other viewers.
-                _ if peer != host => {
-                    if link == PeerLink::Failed {
-                        tracing::info!(%peer, "voice connection with a viewer lost");
-                        voice.speaking.forget(peer);
-                        receiver.remove_voice_peer(peer);
-                        emit(ViewerEvent::PeerLeft { peer });
+                    // ICE reports both `connected` and `completed`.
+                    PeerLink::Connected if !link_up => {
+                        *connected = true;
+                        link_up = true;
+                        interrupted_at = None;
+                        self.emit(ViewerEvent::Connected);
                     }
-                }
-                // ICE reports both `connected` and `completed`.
-                PeerLink::Connected if !link_up => {
-                    connected = true;
-                    link_up = true;
-                    emit(ViewerEvent::Connected);
-                }
-                PeerLink::Connected => {}
-                PeerLink::Disconnected => {
-                    link_up = false;
-                    tracing::warn!("connection to the host interrupted; waiting for it to recover");
-                    emit(ViewerEvent::Interrupted);
-                }
-                PeerLink::Failed if connected => break Ok(ViewerEnd::ConnectionLost),
-                PeerLink::Failed => {
-                    tracing::warn!("no direct connection to the host was possible");
-                    break Ok(ViewerEnd::Unreachable);
-                }
-            },
-            Some(msg) = bus.next() => match bus_outcome(&msg) {
-                BusOutcome::Continue => {
-                    if let Some((who, speaking)) = voice.speaking.update(&msg) {
-                        emit(ViewerEvent::Voice(VoiceEvent::Speaking { who, speaking }));
+                    PeerLink::Connected => {}
+                    PeerLink::Disconnected => {
+                        link_up = false;
+                        interrupted_at.get_or_insert_with(Instant::now);
+                        tracing::warn!("connection to the host interrupted; waiting for it to recover");
+                        self.emit(ViewerEvent::Interrupted);
                     }
+                    PeerLink::Failed if *connected => break Ok(ViewerEnd::ConnectionLost),
+                    PeerLink::Failed => {
+                        tracing::warn!("no direct connection to the host was possible");
+                        break Ok(ViewerEnd::Unreachable);
+                    }
+                },
+                () = sleep_until(give_up_at.unwrap_or_else(Instant::now)), if give_up_at.is_some() => {
+                    tracing::warn!("connection to the host interrupted for too long");
+                    break Ok(ViewerEnd::ConnectionLost);
                 }
-                BusOutcome::Eos => break Ok(ViewerEnd::EndOfStream),
-                BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
-            },
-            () = &mut stop => break Ok(ViewerEnd::Stopped),
-        }
-    };
+                Some(msg) = bus.next() => match bus_outcome(&msg) {
+                    BusOutcome::Continue => {
+                        if let Some((who, speaking)) = self.voice.speaking.update(&msg) {
+                            self.emit(ViewerEvent::Voice(VoiceEvent::Speaking { who, speaking }));
+                        }
+                    }
+                    BusOutcome::Eos => break Ok(ViewerEnd::EndOfStream),
+                    BusOutcome::Error(err) => break Err(SessionError::Pipeline(err)),
+                },
+                () = stop.as_mut() => break Ok(ViewerEnd::Stopped),
+            }
+        };
 
-    receiver.stop();
-    end
+        receiver.stop();
+        // Leave the room now: otherwise our old self lingers there while we
+        // join again.
+        signaling.close();
+        end
+    }
 }
 
 // ------------------------------------------------------------- helpers ----
@@ -532,6 +728,71 @@ mod tests {
         assert_eq!(
             signaling_url_for(&invite, None),
             "wss://abc.trycloudflare.com/ws"
+        );
+    }
+
+    #[test]
+    fn retries_only_what_a_reconnect_can_fix() {
+        assert!(worth_retrying(&Ok(ViewerEnd::ConnectionLost)));
+        assert!(worth_retrying(&Ok(ViewerEnd::Unreachable)));
+        assert!(worth_retrying(&Err(SessionError::SignalingClosed)));
+        assert!(worth_retrying(&Err(SessionError::Refused {
+            code: ErrorCode::RoomFull,
+            message: String::new(),
+        })));
+        assert!(!worth_retrying(&Ok(ViewerEnd::Stopped)));
+        assert!(!worth_retrying(&Ok(ViewerEnd::RoomClosed {
+            reason: String::new()
+        })));
+        assert!(!worth_retrying(&Err(SessionError::Refused {
+            code: ErrorCode::RoomNotFound,
+            message: String::new(),
+        })));
+    }
+
+    fn person(id: u64, name: &str, role: Role) -> RoomPeer {
+        RoomPeer {
+            peer_id: PeerId(id),
+            name: name.into(),
+            role,
+        }
+    }
+
+    #[test]
+    fn rejoining_reports_only_the_changes() {
+        let (events, mut rx) = unbounded_channel();
+        let mut viewer = Viewer {
+            events,
+            voice: VoiceState::new(),
+            transmission_volume: None,
+            volumes: HashMap::new(),
+            known: HashSet::new(),
+        };
+        let host = person(1, "Host", Role::Host);
+        viewer.sync_people(
+            PeerId(1),
+            "Host",
+            &[host.clone(), person(2, "Ana", Role::Viewer)],
+        );
+        let first: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(first.len(), 2, "{first:?}");
+
+        // Back after a drop (with a new id of our own): Ana left, Bia came.
+        viewer.sync_people(PeerId(1), "Host", &[host, person(3, "Bia", Role::Viewer)]);
+        let again: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            again,
+            vec![
+                ViewerEvent::Joined {
+                    host: PeerId(1),
+                    host_name: "Host".into()
+                },
+                ViewerEvent::PeerLeft { peer: PeerId(2) },
+                ViewerEvent::PeerJoined {
+                    peer: PeerId(3),
+                    name: "Bia".into()
+                },
+            ]
         );
     }
 }

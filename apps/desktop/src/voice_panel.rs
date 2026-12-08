@@ -90,8 +90,13 @@ impl VoicePanel {
         self.has_mic
     }
 
+    /// Adds someone; if they are already listed (back after a reconnect),
+    /// only the name is updated, so their volume stays where it was.
     pub fn add(&self, peer: PeerId, name: &str) {
-        self.remove(peer);
+        if let Some(person) = self.rows.borrow().get(&peer) {
+            person.row.set_title(name);
+            return;
+        }
         let speaking = gtk::Image::from_icon_name(SPEAKING_ICON);
         speaking.set_opacity(QUIET_OPACITY);
         speaking.set_tooltip_text(Some("Acende quando a pessoa fala"));
