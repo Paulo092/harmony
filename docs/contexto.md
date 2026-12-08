@@ -60,7 +60,7 @@ Todos ⇄ servidor de sinalização (WebSocket), só para se apresentarem. STUN 
 | Processamento da voz | `webrtcdsp` (AEC, ruído, AGC) com `webrtcechoprobe` na saída de voz |
 | Topologia | Estrela a partir do host para vídeo/áudio do sistema/voz (um `webrtcbin` e um encoder de vídeo por espectador) + conexões só de voz entre espectadores (malha) |
 | Segurança | DTLS-SRTP (padrão WebRTC); id de sala aleatório de 128 bits |
-| Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1 |
+| Distribuição | Flatpak (Flathub) e AppImage; pacotes nativos `.deb` (Ubuntu 24.04+/Zorin 18+) e `PKGBUILD` (Arch) desde a v0.1.1. AppImage antecipado para a v0.3.3 (decisão de 2026-12-07: quem assiste não precisa instalar nada): gerado num Ubuntu 24.04 (`packaging/appimage/`), exige glibc 2.39+; leva GStreamer só com os plugins usados, GTK4/libadwaita e `cloudflared`; usa do sistema glibc, drivers gráficos, `libva` e `libpipewire`; na primeira execução registra o `.desktop` e o `harmony://` em `~/.local/share` apontando para o arquivo |
 
 ## Módulo audio-patchbay (núcleo do diferencial)
 1. Criar o nó virtual `harmony-share` ao iniciar a transmissão.
@@ -161,7 +161,7 @@ harmony/
    - Sem esquema `harmony://`, salas múltiplas nem voz: ficam para a v1.0. Os instaladores da v0.1.1 passam a incluir o `harmony` (`cloudflared` como dependência opcional).
 4. v0.2 — `audio-patchbay` com include/exclude e religação automática; no app, modo de áudio e apps escolhidos podem ser trocados durante a transmissão (a faixa de áudio existe sempre que o patchbay funciona; "Sem áudio" é silêncio, para poder ligar depois sem reconectar).
 5. v0.3 — chat de voz: malha, `webrtcdsp`, saída de voz marcada e excluída do stream, mudo e volume por pessoa.
-6. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas, 4 espectadores, Flatpak e AppImage (o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
+6. v1.0 — app GTK4 completo (a partir da janela da v0.1.2) que transmite e assiste, abertura pelo link `harmony://`, salas, 4 espectadores, Flatpak (o AppImage veio antes, na v0.3.3; o `.deb` e o `PKGBUILD` da v0.1.1 continuam como opção nativa).
 7. v2 — SFU opcional (LiveKit ou mediasoup) para mais espectadores e voz em grupo maior, simulcast, app/transmissão no Windows (WASAPI loopback).
 
 ## Glossário

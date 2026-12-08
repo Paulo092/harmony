@@ -1,6 +1,7 @@
 //! GStreamer pipelines for Harmony: the host's send pipeline (one `webrtcbin`
 //! per viewer), the viewer's receive pipeline, and the voice chat both share.
 
+pub mod check;
 pub mod encoder;
 pub mod ice;
 mod peer;

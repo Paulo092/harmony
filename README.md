@@ -4,7 +4,7 @@ Transmissão de tela para Linux, **com o áudio do sistema**, direto entre os co
 
 Quem transmite e quem assiste usam o mesmo app. A tela e o som vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.3.1, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Flatpak e AppImage ainda não existem (veja o [roteiro](#roteiro)).
+> **Estado:** v0.3.3, em desenvolvimento. Já dá para transmitir tela e áudio pela janela do app, conversar por voz com quem assiste e entrar numa sala clicando no link do convite. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -35,6 +35,25 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Por enquanto, um espectador por vez é o caso testado (o limite planejado é 4).
 
 ## Instalação
+
+### AppImage (qualquer distro recente, sem instalar nada)
+
+Um arquivo só, com GStreamer, GTK e `cloudflared` dentro. Roda no Ubuntu 24.04+ / Zorin OS 18+, Fedora 40+, Debian 13, Arch e derivados (precisa de glibc 2.39 ou mais nova e de PipeWire, que essas distros já trazem).
+
+```bash
+chmod +x Harmony-*-x86_64.AppImage
+./Harmony-*-x86_64.AppImage
+```
+
+Também dá para abrir com dois cliques (no gerenciador de arquivos, marque "Permitir executar como programa" nas propriedades). Na primeira vez, o Harmony se adiciona ao menu de aplicativos e passa a abrir os links `harmony://`; se o arquivo mudar de pasta, basta abri-lo de novo. `./Harmony-*.AppImage --check` lista os componentes de mídia encontrados.
+
+Para gerar o AppImage (sem root nem Docker; dentro de um Ubuntu 24.04 descompactado em `~/.cache/harmony-appimage`, ~6 GB):
+
+```bash
+packaging/appimage/build-rootless.sh          # → dist/Harmony-<versão>-x86_64.AppImage
+# ou, com Docker:
+docker build -f packaging/appimage/Dockerfile --output dist .
+```
 
 ### Arch Linux
 
@@ -136,7 +155,7 @@ apps/
   desktop/         app GTK4 + libadwaita (binário harmony)
   signaling/       servidor axum + WebSocket e página de convite
 deploy/            Dockerfile do servidor de sinalização
-packaging/         .deb (Ubuntu/Zorin) e PKGBUILD (Arch)
+packaging/         AppImage, .deb (Ubuntu/Zorin) e PKGBUILD (Arch)
 docs/contexto.md   escopo, arquitetura e decisões técnicas
 ```
 
@@ -149,5 +168,6 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.1.2: janela mínima (transmitir e assistir sem terminal), sala aberta pelo túnel
 - [x] v0.2: escolha dos apps cujo som entra na transmissão, com troca durante a transmissão
 - [x] v0.3: chat de voz entre todos (mudo, volume por pessoa, quem está falando)
-- [ ] v1.0: app completo, até 4 espectadores, Flatpak e AppImage (o link `harmony://` já funciona desde a v0.3.1)
+- [x] v0.3.3: AppImage (antecipado da v1.0)
+- [ ] v1.0: app completo, até 4 espectadores, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

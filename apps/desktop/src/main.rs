@@ -1,8 +1,10 @@
 //! Harmony desktop app (v0.1.2, minimal window): share the screen or watch.
 //!
 //! `harmony [invite link]` opens the window; with a link it goes straight to
-//! "Entrar numa sala" with the link filled in.
+//! "Entrar numa sala" with the link filled in. `harmony --check` lists the
+//! GStreamer elements found (diagnostics, also for the AppImage).
 
+mod appimage;
 mod host;
 mod relay;
 mod viewer;
@@ -35,7 +37,12 @@ fn main() -> anyhow::Result<glib::ExitCode> {
         )
         .init();
     harmony_media::init()?;
+    if std::env::args().nth(1).as_deref() == Some("--check") {
+        let ok = harmony_media::check::report();
+        return Ok(glib::ExitCode::from(if ok { 0 } else { 1 }));
+    }
     gstgtk4::plugin_register_static().context("cannot register gtk4paintablesink")?;
+    appimage::integrate();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

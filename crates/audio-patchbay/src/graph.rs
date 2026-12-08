@@ -63,6 +63,15 @@ pub(crate) struct LinkSpec {
     pub in_port: u32,
 }
 
+/// A microphone (or another capture source) the voice chat can use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioInput {
+    /// `node.name`, for `pipewiresrc target-object`.
+    pub node_name: String,
+    /// `node.description`, shown to the user.
+    pub description: String,
+}
+
 /// An app currently playing audio, for the "Apps específicos" list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioApp {
@@ -151,6 +160,35 @@ impl Graph {
             }
         }
         links
+    }
+
+    /// Capture sources (`Audio/Source…`: microphones, headsets, virtual
+    /// sources such as a noise filter), sorted by description. Harmony's own
+    /// `harmony-share` is left out.
+    pub(crate) fn inputs(&self) -> Vec<AudioInput> {
+        let mut inputs: Vec<AudioInput> = self
+            .nodes
+            .values()
+            .filter(|node| {
+                node.get("media.class")
+                    .is_some_and(|class| class.starts_with("Audio/Source"))
+                    && node.get("node.name") != Some(crate::NODE_NAME)
+            })
+            .filter_map(|node| {
+                let node_name = node.get("node.name")?.to_owned();
+                let description = node
+                    .get("node.description")
+                    .or(node.get("node.nick"))
+                    .unwrap_or(&node_name)
+                    .to_owned();
+                Some(AudioInput {
+                    node_name,
+                    description,
+                })
+            })
+            .collect();
+        inputs.sort_by_key(|i| i.description.to_lowercase());
+        inputs
     }
 
     /// Apps with a playback stream right now (Harmony itself excluded),
@@ -285,6 +323,30 @@ mod tests {
         let links = g.desired_links(&Rules::everything());
         assert_eq!(pairs(&links), vec![(21, 51), (21, 52)]);
         assert_eq!(g.apps().len(), 1);
+    }
+
+    #[test]
+    fn lists_inputs_without_the_share_node() {
+        let mut g = graph();
+        g.nodes.insert(
+            60,
+            Props::from_pairs([
+                ("media.class", "Audio/Source"),
+                ("node.name", "alsa_input.usb-headset"),
+                ("node.description", "Headset"),
+            ]),
+        );
+        g.nodes.insert(
+            61,
+            Props::from_pairs([
+                ("media.class", "Audio/Source/Virtual"),
+                ("node.name", crate::NODE_NAME),
+            ]),
+        );
+        let inputs = g.inputs();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].node_name, "alsa_input.usb-headset");
+        assert_eq!(inputs[0].description, "Headset");
     }
 
     #[test]

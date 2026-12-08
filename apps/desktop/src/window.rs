@@ -14,7 +14,7 @@ use harmony_protocol::PeerId;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
-use harmony_audio_patchbay::{AppKey, AudioApp, Patchbay};
+use harmony_audio_patchbay::{AppKey, AudioApp, AudioInput, Patchbay};
 
 use crate::host::{self, AudioChoice, HostOptions, HostUpdate};
 use crate::viewer::{self, ViewerUpdate};
@@ -156,11 +156,11 @@ fn host_setup_page(ui: &Ui) -> adw::NavigationPage {
         .model(&gtk::StringList::new(&["720p", "1080p"]))
         .selected(1)
         .build();
-    let mic = microphone_row();
+    let mic = MicPicker::new();
     let group = adw::PreferencesGroup::new();
     group.add(&name);
     group.add(&quality);
-    group.add(&mic);
+    group.add(&mic.row);
     let audio = AudioControls::new(&AudioChoice::Everything);
 
     let start = pill("Começar a transmitir", true);
@@ -174,6 +174,7 @@ fn host_setup_page(ui: &Ui) -> adw::NavigationPage {
     start.connect_clicked({
         let ui = ui.clone();
         let audio = audio.clone();
+        let mic = mic.clone();
         move |_| {
             let Some(name) = valid_name(&name.text()) else {
                 ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
@@ -191,14 +192,18 @@ fn host_setup_page(ui: &Ui) -> adw::NavigationPage {
                 name,
                 audio: choice,
                 max_height: if quality.selected() == 0 { 720 } else { 1080 },
-                microphone: chosen_microphone(&mic),
+                microphone: mic.choice(),
             };
             ui.nav.push(&host_live_page(&ui, options));
         }
     });
     let page = page("Transmitir", None, &clamped(&content), true);
-    // The app list is only needed while this page is on screen.
-    page.connect_hidden(move |_| audio.stop_watching());
+    // The app and microphone lists are only needed while this page is on
+    // screen.
+    page.connect_hidden(move |_| {
+        audio.stop_watching();
+        mic.stop_watching();
+    });
     page
 }
 
@@ -540,16 +545,17 @@ fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         .title("Seu nome")
         .text(default_name())
         .build();
-    let mic = microphone_row();
+    let mic = MicPicker::new();
     let group = adw::PreferencesGroup::new();
     group.add(&link_row);
     group.add(&name);
-    group.add(&mic);
+    group.add(&mic.row);
     let join = pill("Entrar", true);
     let content = column(&[group.upcast_ref(), join.upcast_ref()]);
 
     join.connect_clicked({
         let ui = ui.clone();
+        let mic = mic.clone();
         move |_| {
             let link = link_row.text().trim().to_owned();
             if link.is_empty() {
@@ -560,13 +566,15 @@ fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
                 ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
                 return;
             };
-            match video_page(&ui, link, name, chosen_microphone(&mic)) {
+            match video_page(&ui, link, name, mic.choice()) {
                 Ok(page) => ui.nav.push(&page),
                 Err(err) => ui.error("Não foi possível abrir o vídeo", &err.to_string()),
             }
         }
     });
-    page("Entrar numa sala", None, &clamped(&content), true)
+    let page = page("Entrar numa sala", None, &clamped(&content), true);
+    page.connect_hidden(move |_| mic.stop_watching());
+    page
 }
 
 fn video_page(
@@ -791,22 +799,92 @@ fn unreachable_explanation() -> String {
         .into()
 }
 
-fn microphone_row() -> adw::ComboRow {
-    adw::ComboRow::builder()
-        .title("Microfone")
-        .subtitle("Para conversar durante a transmissão")
-        .model(&gtk::StringList::new(&[
-            "Microfone padrão do sistema",
-            "Nenhum (só ouvir)",
-        ]))
-        .build()
+/// First entries of the microphone list; the system's sources follow.
+const MIC_DEFAULT: u32 = 0;
+const MIC_NONE: u32 = 1;
+const MIC_FIXED: u32 = 2;
+
+/// "Microfone" choice: the system default, none (listen only), or one of
+/// the capture sources PipeWire has right now (kept up to date).
+#[derive(Clone)]
+struct MicPicker {
+    row: adw::ComboRow,
+    model: gtk::StringList,
+    /// Listed after the fixed entries, in the same order.
+    inputs: Rc<RefCell<Vec<AudioInput>>>,
+    /// Feeds the list; dropped when the page goes away.
+    watcher: Rc<RefCell<Option<Patchbay>>>,
 }
 
-fn chosen_microphone(row: &adw::ComboRow) -> Microphone {
-    if row.selected() == 0 {
-        Microphone::Default
-    } else {
-        Microphone::None
+impl MicPicker {
+    fn new() -> Self {
+        let model = gtk::StringList::new(&["Microfone padrão do sistema", "Nenhum (só ouvir)"]);
+        let row = adw::ComboRow::builder()
+            .title("Microfone")
+            .subtitle("Para conversar durante a transmissão")
+            .model(&model)
+            .build();
+        let picker = Self {
+            row,
+            model,
+            inputs: Rc::default(),
+            watcher: Rc::default(),
+        };
+
+        let (tx, mut rx) = unbounded_channel::<Vec<AudioInput>>();
+        match Patchbay::watch_inputs(move |inputs| {
+            let _ = tx.send(inputs);
+        }) {
+            Ok(watcher) => *picker.watcher.borrow_mut() = Some(watcher),
+            // The fixed entries still work.
+            Err(err) => tracing::warn!("cannot list microphones: {err}"),
+        }
+        glib::spawn_future_local({
+            let picker = picker.clone();
+            async move {
+                while let Some(inputs) = rx.recv().await {
+                    picker.show(inputs);
+                }
+            }
+        });
+        picker
+    }
+
+    /// Replaces the listed sources, keeping the current choice when that
+    /// source is still there (else back to the system default).
+    fn show(&self, inputs: Vec<AudioInput>) {
+        let before = self.choice();
+        let labels: Vec<&str> = inputs.iter().map(|i| i.description.as_str()).collect();
+        let listed = self.model.n_items().saturating_sub(MIC_FIXED);
+        self.model.splice(MIC_FIXED, listed, &labels);
+        let selected = match &before {
+            Microphone::None => MIC_NONE,
+            Microphone::Target(name) => inputs
+                .iter()
+                .position(|i| &i.node_name == name)
+                .and_then(|i| u32::try_from(i).ok())
+                .map_or(MIC_DEFAULT, |i| i + MIC_FIXED),
+            Microphone::Default | Microphone::Test => MIC_DEFAULT,
+        };
+        *self.inputs.borrow_mut() = inputs;
+        self.row.set_selected(selected);
+    }
+
+    fn choice(&self) -> Microphone {
+        match self.row.selected() {
+            MIC_DEFAULT => Microphone::Default,
+            MIC_NONE => Microphone::None,
+            n => usize::try_from(n - MIC_FIXED)
+                .ok()
+                .and_then(|i| self.inputs.borrow().get(i).cloned())
+                .map_or(Microphone::Default, |input| {
+                    Microphone::Target(input.node_name)
+                }),
+        }
+    }
+
+    fn stop_watching(&self) {
+        self.watcher.borrow_mut().take();
     }
 }
 

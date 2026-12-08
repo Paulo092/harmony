@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Harmony: a screen with sound waves. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <rect x="22" y="30" width="62" height="44" rx="6" fill="#ffffff"/>
+  <rect x="28" y="36" width="50" height="32" rx="3" fill="#99c1f1"/>
+  <rect x="47" y="74" width="12" height="10" fill="#ffffff"/>
+  <rect x="36" y="84" width="34" height="6" rx="3" fill="#ffffff"/>
+  <path d="M93 44 a16 16 0 0 1 0 22" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+  <path d="M101 36 a28 28 0 0 1 0 38" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+</svg>

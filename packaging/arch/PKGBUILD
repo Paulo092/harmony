@@ -4,7 +4,7 @@
 # When the repository is published, switch to a git/tarball source for AUR.
 
 pkgname=harmony
-pkgver=0.3.1
+pkgver=0.3.3
 pkgrel=1
 pkgdesc='P2P screen sharing for Linux with system audio'
 arch=('x86_64')
@@ -46,4 +46,6 @@ package() {
   done
   install -Dm644 "$_root/apps/desktop/data/io.github.harmony.Harmony.desktop" \
     -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "$_root/apps/desktop/data/io.github.harmony.Harmony.svg" \
+    -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
 }

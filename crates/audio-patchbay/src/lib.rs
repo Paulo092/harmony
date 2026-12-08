@@ -23,7 +23,7 @@ use pw::properties::properties;
 use pw::proxy::ProxyT;
 use pw::types::ObjectType;
 
-pub use crate::graph::AudioApp;
+pub use crate::graph::{AudioApp, AudioInput};
 use crate::graph::{Graph, LinkSpec, PLAYBACK_STREAM, Port, Props};
 pub use crate::rules::{AppKey, OWN_STREAM_KEY, Rule, Rules};
 
@@ -48,6 +48,7 @@ enum Command {
 }
 
 type AppsCallback = Box<dyn Fn(Vec<AudioApp>) + Send>;
+type InputsCallback = Box<dyn Fn(Vec<AudioInput>) + Send>;
 
 /// Runs on its own thread (PipeWire objects are not `Send`).
 pub struct Patchbay {
@@ -59,7 +60,7 @@ impl Patchbay {
     /// Creates `harmony-share` and links the streams `rules` accept. Returns
     /// once the node is ready for `pipewiresrc`.
     pub fn share(rules: Rules) -> Result<Self, PatchbayError> {
-        Self::spawn(Some(rules), None)
+        Self::spawn(Some(rules), None, None)
     }
 
     /// Only reports which apps are playing audio (for the app list); creates
@@ -67,7 +68,15 @@ impl Patchbay {
     pub fn watch_apps(
         on_change: impl Fn(Vec<AudioApp>) + Send + 'static,
     ) -> Result<Self, PatchbayError> {
-        Self::spawn(None, Some(Box::new(on_change)))
+        Self::spawn(None, Some(Box::new(on_change)), None)
+    }
+
+    /// Only reports the microphones (capture sources) available, for the
+    /// voice chat's choice; creates nothing.
+    pub fn watch_inputs(
+        on_change: impl Fn(Vec<AudioInput>) + Send + 'static,
+    ) -> Result<Self, PatchbayError> {
+        Self::spawn(None, None, Some(Box::new(on_change)))
     }
 
     /// Relinks according to new rules (no effect in [`Self::watch_apps`] mode).
@@ -75,13 +84,18 @@ impl Patchbay {
         let _ = self.commands.send(Command::SetRules(rules));
     }
 
-    fn spawn(share: Option<Rules>, on_apps: Option<AppsCallback>) -> Result<Self, PatchbayError> {
+    fn spawn(
+        share: Option<Rules>,
+        on_apps: Option<AppsCallback>,
+        on_inputs: Option<InputsCallback>,
+    ) -> Result<Self, PatchbayError> {
         let (commands, commands_rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("harmony-patchbay".into())
             .spawn(move || {
-                if let Err(err) = run(share, on_apps, commands_rx, ready_tx.clone()) {
+                let watchers = Watchers { on_apps, on_inputs };
+                if let Err(err) = run(share, watchers, commands_rx, ready_tx.clone()) {
                     tracing::error!("patchbay: {err}");
                     let _ = ready_tx.send(Err(err));
                 }
@@ -117,6 +131,12 @@ impl Drop for Patchbay {
     }
 }
 
+/// What the caller wants to hear about.
+struct Watchers {
+    on_apps: Option<AppsCallback>,
+    on_inputs: Option<InputsCallback>,
+}
+
 /// State owned by the PipeWire thread.
 struct Ctx {
     core: pw::core::CoreRc,
@@ -126,8 +146,9 @@ struct Ctx {
     links: RefCell<BTreeMap<LinkSpec, pw::link::Link>>,
     ready: mpsc::Sender<Result<(), PatchbayError>>,
     ready_sent: RefCell<bool>,
-    on_apps: Option<AppsCallback>,
+    watchers: Watchers,
     apps: RefCell<Vec<AudioApp>>,
+    inputs: RefCell<Vec<AudioInput>>,
     /// Playback streams bound to read their full properties.
     streams: RefCell<HashMap<u32, (pw::node::Node, pw::node::NodeListener)>>,
 }
@@ -175,11 +196,18 @@ impl Ctx {
                 let _ = self.ready.send(Ok(()));
             }
         }
-        if let Some(on_apps) = &self.on_apps {
+        if let Some(on_apps) = &self.watchers.on_apps {
             let apps = graph.apps();
             if *self.apps.borrow() != apps {
                 on_apps(apps.clone());
                 *self.apps.borrow_mut() = apps;
+            }
+        }
+        if let Some(on_inputs) = &self.watchers.on_inputs {
+            let inputs = graph.inputs();
+            if *self.inputs.borrow() != inputs {
+                on_inputs(inputs.clone());
+                *self.inputs.borrow_mut() = inputs;
             }
         }
     }
@@ -200,7 +228,7 @@ impl Ctx {
 
 fn run(
     share: Option<Rules>,
-    on_apps: Option<AppsCallback>,
+    watchers: Watchers,
     commands: pw::channel::Receiver<Command>,
     ready: mpsc::Sender<Result<(), PatchbayError>>,
 ) -> Result<(), PatchbayError> {
@@ -218,8 +246,9 @@ fn run(
         links: RefCell::default(),
         ready: ready.clone(),
         ready_sent: RefCell::new(false),
-        on_apps,
+        watchers,
         apps: RefCell::default(),
+        inputs: RefCell::default(),
         streams: RefCell::default(),
     });
 

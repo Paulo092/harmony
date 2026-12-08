@@ -20,6 +20,8 @@ Valem depois que o workspace existir (ver Roadmap em `docs/contexto.md`; comece 
 - `.deb` (Ubuntu 24.04+/Zorin 18+): `docker build -f packaging/deb/Dockerfile --output dist .` → `dist/harmony_*.deb`
 - Testar o `.deb` num Ubuntu 24.04 limpo (container): `packaging/deb/test-in-ubuntu.sh [link do convite]`
 - Pacote Arch: `cd packaging/arch && makepkg -si`
+- AppImage (sem root nem Docker, Ubuntu 24.04 em `~/.cache/harmony-appimage`): `packaging/appimage/build-rootless.sh` → `dist/Harmony-*-x86_64.AppImage`; com Docker: `docker build -f packaging/appimage/Dockerfile --output dist .`
+- Diagnóstico dos plugins GStreamer: `harmony --check`
 
 ## Estrutura
 
@@ -32,7 +34,7 @@ Siga exatamente esta divisão (crates ainda não criados entram aqui quando cheg
 - `apps/desktop` — app GTK4 + libadwaita, binário `harmony`, os dois papéis (`relay.rs`: sinalização local + túnel; `host.rs`/`viewer.rs`: sessões; `window.rs`: UI; `voice_panel.rs`: controles de voz; `data/`: `.desktop`).
 - `apps/signaling` — servidor axum + WebSocket, serve a página estática de convite.
 - `deploy/` — Dockerfile da sinalização (Render ou outro host). Sem coturn: não usamos TURN.
-- `packaging/` — instaladores nativos: `deb/Dockerfile` (gera o `.deb` dentro do Ubuntu 24.04; metadados do `cargo-deb` em `crates/media/Cargo.toml`) e `arch/PKGBUILD`.
+- `packaging/` — instaladores: `deb/Dockerfile` (gera o `.deb` dentro do Ubuntu 24.04; metadados do `cargo-deb` em `crates/media/Cargo.toml`), `arch/PKGBUILD` e `appimage/` (`build.sh` roda dentro do Ubuntu 24.04; `apps/desktop/src/appimage.rs` registra menu e `harmony://` na primeira execução).
 
 ## Regras
 
