@@ -164,9 +164,13 @@ impl Voice {
         if self.mic_tee.is_none() {
             return Ok(None);
         }
-        let transceiver = transceiver_at(webrtc, mline)
-            .ok_or_else(|| glib::bool_error!("no transceiver for voice m-line {mline}"))?;
-        transceiver.set_property("direction", WebRTCRTPTransceiverDirection::Sendrecv);
+        // GStreamer 1.26+ creates the offer's transceivers when the remote
+        // description is set; 1.24 (Ubuntu 24.04, the AppImage) only when
+        // the answer is created. There, asking for `sink_<mline>` creates a
+        // sendrecv transceiver on that m-line, which the answer then uses.
+        if let Some(transceiver) = transceiver_at(webrtc, mline) {
+            transceiver.set_property("direction", WebRTCRTPTransceiverDirection::Sendrecv);
+        }
         // Asking for `sink_<mline>` attaches the pad to that transceiver.
         let sink = webrtc
             .request_pad_simple(&format!("sink_{mline}"))
