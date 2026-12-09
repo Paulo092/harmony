@@ -139,7 +139,12 @@ async fn prepare(
             max_width: options.max_height * 16 / 9,
             max_height: options.max_height,
             fps: 30,
-            bitrate_kbps: 4000,
+            // 720p is also the choice for a weak connection: less to send.
+            bitrate_kbps: if options.max_height <= 720 {
+                2500
+            } else {
+                4000
+            },
         },
         keep_alive: Box::new(Resources {
             _portal: portal,

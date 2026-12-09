@@ -487,8 +487,13 @@ fn add_branch(
         .request_pad_simple("sink_%u")
         .ok_or_else(|| gst::glib::bool_error!("webrtcbin refused a new pad"))?;
     src.link(&sink)?;
-    sink.property::<WebRTCRTPTransceiver>("transceiver")
-        .set_property("direction", WebRTCRTPTransceiverDirection::Sendonly);
+    let transceiver = sink.property::<WebRTCRTPTransceiver>("transceiver");
+    transceiver.set_property("direction", WebRTCRTPTransceiverDirection::Sendonly);
+    // Video: resend packets a watcher reports lost (NACK, over RTX). Audio
+    // relies on Opus FEC instead.
+    if name == "video" {
+        transceiver.set_property("do-nack", true);
+    }
 
     let target = first
         .static_pad("sink")

@@ -22,11 +22,12 @@ use crate::{MediaError, PeerEvents, peer};
 
 const TRANSMISSION_VOLUME: &str = "transmission-volume";
 
-/// `webrtcbin` jitter buffer, within the 50–100 ms the design allows.
-pub const DEFAULT_LATENCY_MS: u32 = 75;
+/// `webrtcbin` jitter buffer: room for a lost video packet to be asked for
+/// again (NACK) and arrive before its frame is due.
+pub const DEFAULT_LATENCY_MS: u32 = 150;
 
 pub struct ReceiverConfig {
-    /// `webrtcbin` jitter buffer, 50–100 ms.
+    /// `webrtcbin` jitter buffer, about 150 ms.
     pub latency_ms: u32,
     /// Where decoded video goes; `None` opens an `autovideosink` window.
     pub video_sink: Option<gst::Element>,
@@ -177,6 +178,17 @@ fn make_webrtcbin(latency_ms: u32, ice: &WebrtcIce) -> Result<gst::Element, Medi
         ],
     )?;
     ice.apply(&webrtc);
+    // Ask for lost packets again (NACK, retransmitted over RTX) on whatever
+    // the sharer offers; it only happens where the offer allows it (video).
+    webrtc.connect("on-new-transceiver", false, |args| {
+        if let Some(Ok(transceiver)) = args
+            .get(1)
+            .map(|v| v.get::<gst_webrtc::WebRTCRTPTransceiver>())
+        {
+            transceiver.set_property("do-nack", true);
+        }
+        None
+    });
     Ok(webrtc)
 }
 
@@ -226,7 +238,14 @@ fn decode_stream(
                 None => make("autovideosink")?,
             };
             vec![
-                make("rtph264depay")?,
+                // After a loss that retransmission could not fill: ask the
+                // sharer for a key frame at once (RTCP PLI) and hold the last
+                // good picture until it comes, instead of drawing over it
+                // with pieces of older frames.
+                make_with(
+                    "rtph264depay",
+                    &[("request-keyframe", "true"), ("wait-for-keyframe", "true")],
+                )?,
                 make("h264parse")?,
                 make_h264_decoder()?,
                 make("queue")?,

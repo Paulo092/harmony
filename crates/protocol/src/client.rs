@@ -56,6 +56,12 @@ impl SignalingReceiver {
 const RETRY_FOR: Duration = Duration::from_secs(90);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 
+/// A ping this often keeps the connection from looking idle. Proxies close
+/// idle WebSockets: Cloudflare's tunnel after about 100 s, which once the
+/// room was set up (no more signaling) made the server see every guest
+/// leave about two minutes in, tearing their connections down.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
+
 /// Connects to `url` (e.g. `ws://127.0.0.1:8080/ws`) and spawns the reader
 /// and writer tasks on the current Tokio runtime.
 pub async fn connect(url: &str) -> Result<(SignalingSender, SignalingReceiver), ClientError> {
@@ -80,11 +86,22 @@ pub async fn connect(url: &str) -> Result<(SignalingSender, SignalingReceiver), 
     let (in_tx, in_rx) = mpsc::unbounded_channel();
 
     tokio::spawn(async move {
-        while let Some(Outgoing::Message(msg)) = out_rx.recv().await {
-            let Ok(json) = serde_json::to_string(&msg) else {
-                continue;
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + KEEPALIVE_EVERY,
+            KEEPALIVE_EVERY,
+        );
+        loop {
+            let frame = tokio::select! {
+                outgoing = out_rx.recv() => match outgoing {
+                    Some(Outgoing::Message(msg)) => match serde_json::to_string(&msg) {
+                        Ok(json) => Message::text(json),
+                        Err(_) => continue,
+                    },
+                    Some(Outgoing::Close) | None => break,
+                },
+                _ = keepalive.tick() => Message::Ping(Default::default()),
             };
-            if sink.send(Message::text(json)).await.is_err() {
+            if sink.send(frame).await.is_err() {
                 break;
             }
         }

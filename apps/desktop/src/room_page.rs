@@ -74,7 +74,8 @@ struct Room {
     own: OwnTile,
     // Our sharing.
     share_button: gtk::Button,
-    sharing_menu: gtk::MenuButton,
+    sharing_menu: gtk::Button,
+    sharing_dialog: adw::Dialog,
     sharing_box: gtk::Box,
     share: RefCell<Option<ShareHandle>>,
     audio_choice: RefCell<AudioChoice>,
@@ -191,12 +192,15 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         voice.mic_group.upcast_ref(),
         voice.people.upcast_ref(),
     ]);
-    popover_content.set_width_request(400);
-    let people = gtk::MenuButton::builder()
+    let people_dialog = panel_dialog("Pessoas", &clamped(&popover_content));
+    let people = gtk::Button::builder()
         .icon_name("system-users-symbolic")
         .tooltip_text("Quem está na sala, volumes e convite")
-        .popover(&gtk::Popover::builder().child(&popover_content).build())
         .build();
+    people.connect_clicked({
+        let window = ui.window.clone();
+        move |_| people_dialog.present(Some(&window))
+    });
     let chat = ChatPanel::new(&main, controls.clone(), creating);
 
     // ---- sharing
@@ -213,15 +217,19 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         .margin_bottom(12)
         .margin_start(12)
         .margin_end(12)
-        .width_request(420)
         .build();
-    let sharing_menu = gtk::MenuButton::builder()
+    let sharing_dialog = panel_dialog("Transmitindo", &sharing_box);
+    let sharing_menu = gtk::Button::builder()
         .label("Transmitindo")
         .tooltip_text("Som da transmissão e parar")
         .css_classes(["destructive-action"])
-        .popover(&gtk::Popover::builder().child(&sharing_box).build())
         .visible(false)
         .build();
+    sharing_menu.connect_clicked({
+        let window = ui.window.clone();
+        let dialog = sharing_dialog.clone();
+        move |_| dialog.present(Some(&window))
+    });
 
     // ---- header
     let leave = gtk::Button::builder().label("Sair").build();
@@ -272,6 +280,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         own,
         share_button: share_button.clone(),
         sharing_menu,
+        sharing_dialog,
         sharing_box,
         share: RefCell::default(),
         audio_choice: RefCell::new(AudioChoice::Everything),
@@ -832,6 +841,7 @@ impl Room {
         if sharing {
             self.show_live_audio();
         } else {
+            self.sharing_dialog.close();
             self.share.borrow_mut().take();
             self.watchers.borrow_mut().clear();
             if let Some(audio) = self.live_audio.borrow_mut().take() {
@@ -861,9 +871,9 @@ impl Room {
         stop.add_css_class("destructive-action");
         stop.connect_clicked({
             let controls = self.controls.clone();
-            let menu = self.sharing_menu.clone();
+            let dialog = self.sharing_dialog.clone();
             move |_| {
-                menu.popdown();
+                dialog.close();
                 let _ = controls.send(SessionControl::StopSharing);
             }
         });
@@ -923,11 +933,27 @@ fn own_tile() -> OwnTile {
     OwnTile { card, state }
 }
 
+/// A panel drawn inside the window. Not a popover: on Wayland that is a
+/// surface of its own, and with a dropdown inside (microphone, sound) it
+/// could stop closing on outside clicks and float over other apps' windows.
+/// Presented again on each click; closing only hides it.
+fn panel_dialog(title: &str, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(content));
+    adw::Dialog::builder()
+        .title(title)
+        .content_width(480)
+        .child(&toolbar)
+        .build()
+}
+
 /// Asks what to share (sound, quality), then the system's own dialog asks
 /// which screen or window.
 fn share_dialog(room: &Rc<Room>) {
     let quality = adw::ComboRow::builder()
         .title("Qualidade")
+        .subtitle("720p pesa menos na internet")
         .model(&gtk::StringList::new(&["720p", "1080p"]))
         .selected(1)
         .build();
