@@ -66,7 +66,8 @@ struct Args {
     /// Video bitrate (the same for every watcher), kbit/s.
     #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u32).range(500..=20000))]
     bitrate: u32,
-    /// Force an encoder: vah264enc, nvh264enc or x264enc.
+    /// Force an encoder: vah264enc, nvcudah264enc, nvh264enc or
+    /// x264enc.
     #[arg(long)]
     encoder: Option<String>,
     #[arg(long, default_value = "Host")]

@@ -380,11 +380,18 @@ fn build_output(pipeline: &gst::Pipeline, probe_name: &str) -> Result<gst::Eleme
         make_with("audiotestsrc", &[("is-live", "true"), ("wave", "silence")])?,
         capsfilter(RAW_VOICE)?,
     ];
-    let output = [
-        mixer.clone(),
-        capsfilter(RAW_VOICE)?,
-        // The reference webrtcdsp subtracts from the microphone.
-        make("webrtcechoprobe")?,
+    let mut output = vec![mixer.clone(), capsfilter(RAW_VOICE)?];
+    // The reference webrtcdsp subtracts from the microphone. Both come from
+    // the `webrtcdsp` plugin, which some distributions lack (Ubuntu 24.04):
+    // then voice works without echo cancellation.
+    match make("webrtcechoprobe") {
+        Ok(probe) => {
+            probe.set_property("name", probe_name);
+            output.push(probe);
+        }
+        Err(err) => tracing::warn!("no echo cancellation for the voices: {err}"),
+    }
+    output.extend([
         make("audioconvert")?,
         make_with(
             "pipewiresink",
@@ -393,10 +400,7 @@ fn build_output(pipeline: &gst::Pipeline, probe_name: &str) -> Result<gst::Eleme
                 "props,media.role=Communication,media.name=harmony-voice,harmony.stream=voice",
             )],
         )?,
-    ];
-    if let Some(probe) = output.get(2) {
-        probe.set_property("name", probe_name);
-    }
+    ]);
     // Development: send the voices to another PipeWire sink (a null sink
     // keeps test tones off the speakers).
     if let (Some(sink), Ok(target)) = (output.last(), std::env::var("HARMONY_VOICE_OUTPUT")) {

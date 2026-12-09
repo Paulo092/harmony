@@ -78,7 +78,7 @@ impl Relay {
 /// Starts `cloudflared` and waits for the `https://…trycloudflare.com`
 /// address it prints on stderr.
 async fn start_tunnel(local: &str) -> anyhow::Result<(Child, String)> {
-    let mut child = match Command::new("cloudflared")
+    let mut child = match Command::new(helper_binary("cloudflared"))
         .args(["tunnel", "--no-autoupdate", "--url", local])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -142,11 +142,17 @@ fn tunnel_url(line: &str) -> Option<String> {
 /// `harmony-signaling` next to this binary (installed packages, `cargo
 /// build`), else from `PATH`.
 fn signaling_binary() -> PathBuf {
+    helper_binary("harmony-signaling")
+}
+
+/// A helper program next to this executable (the AppImage bundles them in
+/// its `usr/bin`), else whatever `PATH` finds.
+fn helper_binary(name: &str) -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("harmony-signaling")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("harmony-signaling"))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn free_port() -> anyhow::Result<u16> {

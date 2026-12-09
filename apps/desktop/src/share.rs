@@ -125,7 +125,8 @@ async fn prepare(
         system_audio.source.clone()
     };
     let _ = ui.send(ShareUpdate::AudioAdjustable(system_audio.is_filtered()));
-    let encoder = H264Encoder::detect()?;
+    // Trial encodes block for a moment: keep them off the runtime threads.
+    let encoder = tokio::task::spawn_blocking(H264Encoder::detect).await??;
     tracing::info!(encoder = encoder.factory_name(), "video encoder");
 
     let system_audio = Arc::new(Mutex::new(system_audio));

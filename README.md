@@ -34,6 +34,7 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 
 - **Sem TURN:** a conexão é sempre direta. Se a rede dos dois lados bloquear P2P (NAT simétrico, algumas operadoras com CGNAT, redes corporativas), a conexão não fecha. Nesse caso, use outra rede ou uma VPN P2P como o [Tailscale](https://tailscale.com/).
 - Só Linux, nos dois lados. Não há player no navegador.
+- No Ubuntu 24.04 / Zorin 18 (e no AppImage), a voz fica **sem cancelamento de eco e sem redução de ruído**: a distribuição não traz o plugin `webrtcdsp` do GStreamer. Lá, fone de ouvido é obrigatório para não haver eco.
 - **Use fone de ouvido** durante a conversa. O cancelamento de eco cobre as vozes, mas não o som da transmissão: se ele sair na caixa de som, o microfone o capta e os outros ouvem de novo.
 - A sala termina quando quem a abriu sai (é a máquina dele que hospeda a sinalização e o túnel).
 - Cada transmissão sobe 2,5–6 Mbps para cada pessoa que assiste: com 4 assistindo, quem transmite precisa de uns 16–24 Mbps de upload.
@@ -185,4 +186,5 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [ ] v0.6: imagens e arquivos no chat
 - [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
+- [ ] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala mais fechado; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

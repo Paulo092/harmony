@@ -36,6 +36,7 @@ GTK_PLUGIN_SHA256=b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa3379603751
 # `harmony --check` lists what the result really has.
 GST_PLUGINS=(
   coreelements                                   # queue, tee, capsfilter, fakesink
+  app                                            # appsrc/appsink: webrtcbin's data channels (chat)
   audioconvert audioresample audiotestsrc audiomixer volume opus
   videoconvertscale videorate videotestsrc pbtypes
   rtp rtpmanager level autodetect                # -good
@@ -96,6 +97,9 @@ fetch "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/$GTK
 # Only "continuous" builds exist; they carry the static runtime.
 fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
   appimagetool-x86_64.AppImage
+# The AppImage runtime: appimagetool would download it on every run.
+fetch https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
+  runtime-x86_64
 fetch "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64" \
   cloudflared "$CLOUDFLARED_SHA256"
 echo "Tool checksums (recorded in the build log):"
@@ -140,21 +144,36 @@ linuxdeploy-x86_64.AppImage --appdir "$appdir" \
   --exclude-library 'libgbm.so*' --exclude-library 'libvulkan.so*' \
   --exclude-library 'libva.so*' --exclude-library 'libva-*.so*'
 
+# NSS: Ubuntu's libsrtp2 encrypts with it, and linuxdeploy leaves it out
+# (excludelist). On other distributions the host's NSS then fails to set up
+# SRTP ("Could not initialize SRTP encoder"), so bundle Ubuntu's. softokn and
+# freebl are loaded at run time from the directory of libnss3.
+for lib in libnss3 libnssutil3 libsmime3 libsoftokn3 libfreebl3 libfreeblpriv3 \
+  libnspr4 libplc4 libplds4; do
+  cp -L "/usr/lib/x86_64-linux-gnu/$lib.so" "$appdir/usr/lib/"
+done
+
 # Runs after the plugins' hooks (alphabetical order).
 cat > "$appdir/apprun-hooks/zz-harmony.sh" <<'HOOK'
 # Harmony: cloudflared and harmony-signaling are bundled.
 export PATH="$APPDIR/usr/bin:$PATH"
-# The GTK plugin forces X11 and a fixed theme; GTK 4 and libadwaita are fine
-# on Wayland and follow the system's light/dark style themselves.
-unset GDK_BACKEND GTK_THEME
+# The GTK plugin pins a theme; libadwaita follows the system's light/dark
+# style by itself. It also forces X11 (GDK_BACKEND=x11): kept, since the
+# AppImage has only been tested that way (through XWayland on Wayland).
+unset GTK_THEME
 # Our own plugin registry, never mixed with the system GStreamer's.
 export GST_REGISTRY_1_0="${XDG_CACHE_HOME:-$HOME/.cache}/harmony/gstreamer-registry.bin"
 # Hardware video (VA-API) drivers come from the system.
 export LIBVA_DRIVERS_PATH="${LIBVA_DRIVERS_PATH:-/usr/lib/x86_64-linux-gnu/dri:/usr/lib64/dri:/usr/lib/dri}"
 HOOK
+# linuxdeploy wrote AppRun listing only the hooks that existed then (its
+# plugins'): source ours too, last, or none of the above applies.
+sed -i 's|^exec "$this_dir"/AppRun.wrapped|source "$this_dir"/apprun-hooks/"zz-harmony.sh"\n&|' "$appdir/AppRun"
+grep -q 'zz-harmony.sh' "$appdir/AppRun" || { echo "AppRun does not load zz-harmony.sh" >&2; exit 1; }
 
 echo "==> AppImage"
 mkdir -p "$OUT"
 appimage="$OUT/Harmony-$version-x86_64.AppImage"
-ARCH=x86_64 appimagetool-x86_64.AppImage --no-appstream "$appdir" "$appimage"
+ARCH=x86_64 appimagetool-x86_64.AppImage --no-appstream --runtime-file "$tools/runtime-x86_64" \
+  "$appdir" "$appimage"
 ls -la "$appimage"

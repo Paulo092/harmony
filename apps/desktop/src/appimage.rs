@@ -7,10 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::APP_ICON as ICON;
+
 const DESKTOP_ID: &str = "io.github.harmony.Harmony.desktop";
 const DESKTOP_FILE: &str = include_str!("../data/io.github.harmony.Harmony.desktop");
 const ICON_NAME: &str = "io.github.harmony.Harmony.svg";
-const ICON: &[u8] = include_bytes!("../data/io.github.harmony.Harmony.svg");
 
 pub fn integrate() {
     let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) else {

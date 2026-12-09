@@ -21,6 +21,8 @@ use gtk::{gio, glib};
 use tracing_subscriber::EnvFilter;
 
 const APP_ID: &str = "io.github.harmony.Harmony";
+/// The app icon (SVG), embedded for the home page and the AppImage menu entry.
+pub(crate) const APP_ICON: &[u8] = include_bytes!("../data/io.github.harmony.Harmony.svg");
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 

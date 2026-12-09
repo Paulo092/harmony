@@ -48,7 +48,7 @@ pub enum MediaError {
     Init(#[from] gst::glib::Error),
     #[error("missing GStreamer element `{0}` (install the plugin that provides it)")]
     MissingElement(String),
-    #[error("no H.264 encoder found (tried vah264enc, nvh264enc, x264enc)")]
+    #[error("no working H.264 encoder (tried vah264enc, nvcudah264enc, nvh264enc, x264enc)")]
     NoH264Encoder,
     #[error("no H.264 decoder found (tried vah264dec, nvh264dec, avdec_h264)")]
     NoH264Decoder,

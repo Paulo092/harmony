@@ -20,7 +20,7 @@ pub const REQUIREMENTS: &[Requirement] = &[
     req("vídeo H.264 (leitura)", &["h264parse"], true),
     req(
         "codificador de vídeo",
-        &["vah264enc", "nvh264enc", "x264enc"],
+        &["vah264enc", "nvcudah264enc", "nvh264enc", "x264enc"],
         true,
     ),
     req(
@@ -38,6 +38,10 @@ pub const REQUIREMENTS: &[Requirement] = &[
     req("mistura de áudio", &["audiomixer"], true),
     req("volume", &["volume"], true),
     req("PipeWire (captura e saída de som)", &["pipewiresrc"], true),
+    // The chat's data channels: SCTP, plus the appsrc/appsink webrtcbin
+    // creates for each channel (without them the whole connection fails).
+    req("chat (canal de dados)", &["sctpenc"], true),
+    req("chat (entrega das mensagens)", &["appsrc"], true),
     req("cancelamento de eco da voz", &["webrtcdsp"], false),
     req("indicador de quem fala", &["level"], false),
     req("captura no X11 sem portal", &["ximagesrc"], false),
@@ -86,6 +90,21 @@ pub fn report() -> bool {
                     requirement.factories.join(" ou ")
                 );
             }
+        }
+    }
+    // A plugin being present is not enough for the encoders: test them.
+    match crate::encoder::H264Encoder::detect() {
+        Ok(encoder) => println!(
+            "  ok     {:<36} {}",
+            "codificador de vídeo (testado)",
+            encoder.factory_name()
+        ),
+        Err(_) => {
+            ok = false;
+            println!(
+                "  FALTA  {:<36} nenhum funcionou",
+                "codificador de vídeo (testado)"
+            );
         }
     }
     println!(

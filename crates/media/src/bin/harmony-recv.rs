@@ -40,7 +40,8 @@ struct Args {
     /// Share something in the room too.
     #[arg(long, value_enum, default_value_t = Share::None)]
     share: Share,
-    /// Force an encoder for `--share`: vah264enc, nvh264enc or x264enc.
+    /// Force an encoder for `--share`: vah264enc, nvcudah264enc, nvh264enc or
+    /// x264enc.
     #[arg(long)]
     encoder: Option<String>,
     /// Do not watch other people's transmissions.

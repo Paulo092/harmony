@@ -126,9 +126,12 @@ fn home_page(ui: &Ui) -> adw::NavigationPage {
     buttons.append(&create);
     buttons.append(&join);
 
-    let status = adw::StatusPage::builder()
-        .icon_name("video-display-symbolic")
-        .title("Harmony")
+    let status = adw::StatusPage::builder().title("Harmony");
+    let status = match app_logo() {
+        Some(logo) => status.paintable(&logo),
+        None => status.icon_name("video-display-symbolic"),
+    };
+    let status = status
         .description(
             "Uma sala para até 5 pessoas, com voz, chat e telas compartilhadas, \
              direto entre os computadores.",
@@ -145,6 +148,21 @@ fn home_page(ui: &Ui) -> adw::NavigationPage {
         move |_| ui.nav.push(&join_page(&ui, None))
     });
     page("Harmony", Some(HOME), &status, true)
+}
+
+/// The app icon, rasterised at twice the page's 128 px so it stays sharp on
+/// HiDPI screens. `None` if the SVG loader (librsvg) is missing.
+fn app_logo() -> Option<gtk::gdk::Paintable> {
+    use gtk::{gdk, gdk_pixbuf, gio};
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(crate::APP_ICON));
+    match gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, 256, 256, true, gio::Cancellable::NONE)
+    {
+        Ok(pixbuf) => Some(gdk::Texture::for_pixbuf(&pixbuf).upcast()),
+        Err(err) => {
+            tracing::warn!("cannot load the app icon: {err}");
+            None
+        }
+    }
 }
 
 fn create_page(ui: &Ui) -> adw::NavigationPage {
