@@ -10,7 +10,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use harmony_media::gst;
-use harmony_media::session::{RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState};
+use harmony_media::session::{ChatEvent, RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState};
 use harmony_media::voice::Microphone;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -18,6 +18,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::chat_panel::ChatPanel;
 use crate::room::{self, RoomOptions, RoomUpdate};
 use crate::share::{self, AudioChoice, ShareHandle, ShareOptions, ShareUpdate};
+use crate::sounds::{self, Sound};
 use crate::voice_panel::VoicePanel;
 use crate::window::{AudioControls, Ui, clamped, column, page, pill, unreachable_explanation};
 
@@ -81,6 +82,9 @@ struct Room {
     audio_choice: RefCell<AudioChoice>,
     live_audio: RefCell<Option<AudioControls>>,
     watchers: RefCell<BTreeSet<PeerId>>,
+    /// Between `Reconnecting` and the next `Joined`: people leaving and
+    /// coming back then is our own reconnection, not worth a sound.
+    reconnecting: Cell<bool>,
 }
 
 pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
@@ -164,11 +168,17 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         .bidirectional()
         .sync_create()
         .build();
+    // Connected after the binding's first sync: runs on real changes only.
     mic_toggle.connect_active_notify(|button| {
         button.set_icon_name(if button.is_active() {
             "audio-input-microphone-symbolic"
         } else {
             "microphone-sensitivity-muted-symbolic"
+        });
+        sounds::play(if button.is_active() {
+            Sound::MicOn
+        } else {
+            Sound::MicOff
         });
     });
     let copy = gtk::Button::builder()
@@ -286,6 +296,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         audio_choice: RefCell::new(AudioChoice::Everything),
         live_audio: RefCell::default(),
         watchers: RefCell::default(),
+        reconnecting: Cell::new(false),
     });
 
     // ---- wiring
@@ -398,6 +409,11 @@ impl Room {
     fn event(self: &Rc<Self>, event: RoomEvent) {
         match event {
             RoomEvent::Joined { me, host, invite } => {
+                sounds::play(if self.reconnecting.replace(false) {
+                    Sound::Reconnected
+                } else {
+                    Sound::YouJoined
+                });
                 self.me.set(Some(me));
                 self.host.set(Some(host));
                 self.share_button.set_sensitive(true);
@@ -427,6 +443,9 @@ impl Room {
                 }
                 self.voice.add(peer, &name);
                 self.voice.set_status(peer, "Conectando…");
+                if arrived && !self.reconnecting.get() {
+                    sounds::play(Sound::PeerJoined);
+                }
                 if arrived {
                     self.chat.joined(peer, &name);
                 } else {
@@ -435,6 +454,9 @@ impl Room {
                 self.names.borrow_mut().insert(peer, name);
             }
             RoomEvent::PeerLeft { peer } => {
+                if !self.reconnecting.get() {
+                    sounds::play(Sound::PeerLeft);
+                }
                 self.voice.remove(peer);
                 self.chat.left(peer);
                 self.remove_tile(peer);
@@ -458,13 +480,31 @@ impl Room {
                 &unreachable_explanation(),
             ),
             RoomEvent::Sharing { peer, sharing } => {
+                // `sharing` is sent again whenever someone joins: a sound
+                // only when it changes.
+                if sharing != self.tiles.borrow().contains_key(&peer) {
+                    sounds::play(if sharing {
+                        Sound::ShareStarted
+                    } else {
+                        Sound::ShareEnded
+                    });
+                }
                 if sharing {
                     self.add_tile(peer);
                 } else {
                     self.remove_tile(peer);
                 }
             }
-            RoomEvent::OwnSharing { sharing, error } => self.own_sharing(sharing, error),
+            RoomEvent::OwnSharing { sharing, error } => {
+                if sharing != self.sharing_menu.is_visible() {
+                    sounds::play(if sharing {
+                        Sound::ShareStarted
+                    } else {
+                        Sound::ShareEnded
+                    });
+                }
+                self.own_sharing(sharing, error);
+            }
             RoomEvent::Watcher { peer, watching } => {
                 if watching {
                     self.watchers.borrow_mut().insert(peer);
@@ -477,9 +517,19 @@ impl Room {
             RoomEvent::SignalingLost => self.show_banner(
                 "A sala saiu da internet: quem já está aqui continua, mas ninguém novo entra",
             ),
-            RoomEvent::Reconnecting => self.show_banner("A conexão caiu. Reconectando…"),
+            RoomEvent::Reconnecting => {
+                if !self.reconnecting.replace(true) {
+                    sounds::play(Sound::ConnectionLost);
+                }
+                self.show_banner("A conexão caiu. Reconectando…");
+            }
             RoomEvent::Voice(event) => self.voice.update(&event),
-            RoomEvent::Chat(event) => self.chat.update(&event),
+            RoomEvent::Chat(event) => {
+                if matches!(event, ChatEvent::Received { .. }) {
+                    sounds::play(Sound::Message);
+                }
+                self.chat.update(&event);
+            }
         }
     }
 

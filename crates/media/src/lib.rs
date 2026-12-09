@@ -11,6 +11,7 @@ mod peer;
 pub mod receiver;
 pub mod sender;
 pub mod session;
+pub mod sound;
 pub mod system_audio;
 mod util;
 pub mod voice;

@@ -10,6 +10,7 @@ mod relay;
 mod room;
 mod room_page;
 mod share;
+mod sounds;
 mod voice_panel;
 mod window;
 

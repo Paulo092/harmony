@@ -44,6 +44,7 @@ pub const REQUIREMENTS: &[Requirement] = &[
     req("chat (entrega das mensagens)", &["appsrc"], true),
     req("cancelamento de eco da voz", &["webrtcdsp"], false),
     req("indicador de quem fala", &["level"], false),
+    req("sons da interface", &["wavparse"], false),
     req("captura no X11 sem portal", &["ximagesrc"], false),
 ];
 

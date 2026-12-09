@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.5.0, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.5.1, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 

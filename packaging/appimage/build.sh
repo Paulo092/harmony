@@ -39,7 +39,7 @@ GST_PLUGINS=(
   app                                            # appsrc/appsink: webrtcbin's data channels (chat)
   audioconvert audioresample audiotestsrc audiomixer volume opus
   videoconvertscale videorate videotestsrc pbtypes
-  rtp rtpmanager level autodetect                # -good
+  rtp rtpmanager level autodetect wavparse       # -good
   webrtc dtls srtp sctp videoparsersbad debugutilsbad  # -bad
   x264                                           # -ugly
   libav                                          # avdec_h264 (software decoding)
