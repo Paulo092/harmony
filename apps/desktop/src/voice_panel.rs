@@ -1,8 +1,8 @@
-//! Voice chat controls, shared by the host's page and the viewer's video
-//! page: own microphone (mute), and one row per person with a speaking
-//! indicator, a muted icon and a volume slider.
+//! Who is in the room, for the sidebar: one row per person (who speaks, who
+//! is muted, who is sharing; a click opens their volume), and our own bar
+//! with the microphone button.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -12,102 +12,229 @@ use harmony_media::voice::Speaker;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::UnboundedSender;
 
-const SPEAKING_ICON: &str = "audio-volume-high-symbolic";
+use crate::sounds::{self, Sound};
+use crate::widgets::{avatar, label, live_badge, section};
+use crate::window::{row, set_margins};
+
+const MIC_ICON: &str = "audio-input-microphone-symbolic";
 const MUTED_ICON: &str = "microphone-sensitivity-muted-symbolic";
-const QUIET_OPACITY: f64 = 0.2;
+const SPEAKING: &str = "speaking";
+
+/// The direct connection with someone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Connecting,
+    Connected,
+    Unstable,
+}
+
+/// The line of one person: avatar, name, and what is going on with them.
+#[derive(Clone)]
+struct Line {
+    content: gtk::Box,
+    avatar: gtk::Label,
+    name: gtk::Label,
+    status: gtk::Label,
+    live: gtk::Label,
+    muted: gtk::Image,
+}
+
+impl Line {
+    fn new(name: &str, peer: Option<PeerId>) -> Self {
+        let avatar = avatar(name, peer, 28);
+        let name = label(name, &[]);
+        let status = label("", &["harmony-muted", "harmony-small"]);
+        status.set_visible(false);
+        let texts = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        texts.append(&name);
+        texts.append(&status);
+        let live = live_badge();
+        live.set_tooltip_text(Some("Transmitindo a tela"));
+        live.set_visible(false);
+        let muted = gtk::Image::from_icon_name(MUTED_ICON);
+        muted.add_css_class("harmony-bad");
+        muted.set_tooltip_text(Some("Microfone desligado"));
+        muted.set_visible(false);
+        let content = row(10);
+        content.append(&avatar);
+        content.append(&texts);
+        content.append(&live);
+        content.append(&muted);
+        Self {
+            content,
+            avatar,
+            name,
+            status,
+            live,
+            muted,
+        }
+    }
+
+    fn set_status(&self, status: &str) {
+        self.status.set_label(status);
+        self.status.set_visible(!status.is_empty());
+    }
+
+    fn set_speaking(&self, speaking: bool) {
+        if speaking {
+            self.avatar.add_css_class(SPEAKING);
+        } else {
+            self.avatar.remove_css_class(SPEAKING);
+        }
+    }
+}
 
 struct Person {
-    row: adw::ActionRow,
-    speaking: gtk::Image,
-    muted: gtk::Image,
+    line: Line,
+    root: gtk::Box,
+    volume: gtk::Scale,
+    link: Cell<Link>,
+}
+
+/// Where our own microphone shows: our line in the list and the bar.
+#[derive(Clone)]
+struct OwnView {
+    line: Line,
+    avatar: gtk::Label,
+    status: gtk::Label,
+    has_mic: bool,
+}
+
+impl OwnView {
+    fn show(&self, mic: &gtk::ToggleButton, speaking: bool) {
+        let on = mic.is_active();
+        mic.set_icon_name(if on { MIC_ICON } else { MUTED_ICON });
+        if on {
+            mic.remove_css_class("harmony-bad");
+        } else {
+            mic.add_css_class("harmony-bad");
+        }
+        self.line.muted.set_visible(!on);
+        let speaking = speaking && on;
+        self.line.set_speaking(speaking);
+        if speaking {
+            self.avatar.add_css_class(SPEAKING);
+        } else {
+            self.avatar.remove_css_class(SPEAKING);
+        }
+        self.status.set_label(match (self.has_mic, on) {
+            (false, _) => "Sem microfone: só ouvindo",
+            (true, true) => "Microfone ligado",
+            (true, false) => "Microfone desligado",
+        });
+    }
 }
 
 #[derive(Clone)]
 pub struct VoicePanel {
-    /// "Seu microfone" switch.
-    pub mic_group: adw::PreferencesGroup,
-    /// Everyone else.
-    pub people: adw::PreferencesGroup,
-    mic: adw::SwitchRow,
-    has_mic: bool,
-    nobody: adw::ActionRow,
+    /// "Na sala", ourselves included.
+    pub people: gtk::Box,
+    /// Our name and microphone, for the bottom of the sidebar.
+    pub own_bar: gtk::Box,
+    title: gtk::Label,
+    own: OwnView,
+    mic: gtk::ToggleButton,
     rows: Rc<RefCell<BTreeMap<PeerId, Person>>>,
     controls: UnboundedSender<SessionControl>,
 }
 
 impl VoicePanel {
-    /// `people_title`: heading of the list ("Quem está assistindo", …).
-    pub fn new(
-        people_title: &str,
-        nobody: &str,
-        has_mic: bool,
-        controls: UnboundedSender<SessionControl>,
-    ) -> Self {
-        let mic = adw::SwitchRow::builder()
-            .title("Seu microfone")
+    pub fn new(own_name: &str, has_mic: bool, controls: UnboundedSender<SessionControl>) -> Self {
+        let title = section("Na sala");
+        title.set_margin_start(8);
+        title.set_margin_bottom(6);
+        let me = Line::new(own_name, None);
+        me.content.add_css_class("harmony-person");
+        me.set_status("Você");
+        let people = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        people.append(&title);
+        people.append(&me.content);
+
+        let own_avatar = avatar(own_name, None, 32);
+        let own_status = label("", &["harmony-muted", "harmony-small"]);
+        let texts = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        texts.append(&label(own_name, &["heading"]));
+        texts.append(&own_status);
+        let mic = gtk::ToggleButton::builder()
+            .icon_name(if has_mic { MIC_ICON } else { MUTED_ICON })
+            .tooltip_text("Ligar ou desligar seu microfone")
             .active(has_mic)
             .sensitive(has_mic)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
             .build();
-        if !has_mic {
-            mic.set_subtitle("Sem microfone: você só ouve");
-        }
-        let mic_group = adw::PreferencesGroup::builder().title("Voz").build();
-        mic_group.add(&mic);
+        let own_bar = row(10);
+        own_bar.append(&own_avatar);
+        own_bar.append(&texts);
+        own_bar.append(&mic);
+        set_margins(&own_bar, 8, 12);
 
-        let people = adw::PreferencesGroup::builder().title(people_title).build();
-        let nobody = adw::ActionRow::builder().title(nobody).build();
-        people.add(&nobody);
-
-        mic.connect_active_notify({
-            let controls = controls.clone();
-            move |row| {
-                if !row.is_sensitive() {
-                    return;
-                }
-                let _ = controls.send(SessionControl::SetMuted(!row.is_active()));
-                if !row.is_active() {
-                    row.set_subtitle("Desligado: ninguém ouve você");
-                }
-            }
-        });
-        Self {
-            mic_group,
+        let panel = Self {
             people,
+            own_bar,
+            title,
+            own: OwnView {
+                line: me,
+                avatar: own_avatar,
+                status: own_status,
+                has_mic,
+            },
             mic,
-            has_mic,
-            nobody,
             rows: Rc::default(),
             controls,
-        }
+        };
+        panel.mic.connect_active_notify({
+            let controls = panel.controls.clone();
+            let own = panel.own.clone();
+            move |button| {
+                let on = button.is_active();
+                let _ = controls.send(SessionControl::SetMuted(!on));
+                sounds::play(if on { Sound::MicOn } else { Sound::MicOff });
+                own.show(button, false);
+            }
+        });
+        panel.own.show(&panel.mic, false);
+        panel.show_count();
+        panel
     }
 
-    /// The microphone switch, for a quick toggle elsewhere (header bar).
-    pub fn mic_switch(&self) -> &adw::SwitchRow {
-        &self.mic
+    fn show_count(&self) {
+        self.title.set_label(&format!("NA SALA — {}", self.count()));
     }
 
-    pub fn has_mic(&self) -> bool {
-        self.has_mic
+    /// People in the room, ourselves included.
+    pub fn count(&self) -> usize {
+        self.rows.borrow().len() + 1
     }
 
     /// Adds someone; if they are already listed (back after a reconnect),
     /// only the name is updated, so their volume stays where it was.
     pub fn add(&self, peer: PeerId, name: &str) {
         if let Some(person) = self.rows.borrow().get(&peer) {
-            person.row.set_title(name);
+            person.line.name.set_label(name);
+            person.line.avatar.set_label(&crate::widgets::initial(name));
+            person
+                .volume
+                .set_tooltip_text(Some(&format!("Volume da voz de {name}")));
             return;
         }
-        let speaking = gtk::Image::from_icon_name(SPEAKING_ICON);
-        speaking.set_opacity(QUIET_OPACITY);
-        speaking.set_tooltip_text(Some("Acende quando a pessoa fala"));
-        let muted = gtk::Image::from_icon_name(MUTED_ICON);
-        muted.set_tooltip_text(Some("Microfone desligado"));
-        muted.set_visible(false);
+        let line = Line::new(name, Some(peer));
+        // Opens right under the row, not in a popover (see `panel_dialog`).
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
         volume.set_value(1.0);
         volume.add_mark(1.0, gtk::PositionType::Bottom, None);
-        volume.set_width_request(140);
-        volume.set_valign(gtk::Align::Center);
+        volume.set_margin_start(38);
         volume.set_tooltip_text(Some(&format!("Volume da voz de {name}")));
         volume.connect_value_changed({
             let controls = self.controls.clone();
@@ -118,33 +245,68 @@ impl VoicePanel {
                 });
             }
         });
-        let row = adw::ActionRow::builder().title(name).build();
-        row.add_prefix(&speaking);
-        row.add_suffix(&muted);
-        row.add_suffix(&volume);
-        self.people.add(&row);
+        let revealer = gtk::Revealer::builder().child(&volume).build();
+        let button = gtk::ToggleButton::builder()
+            .child(&line.content)
+            .tooltip_text("Ajustar o volume da voz")
+            .css_classes(["flat", "harmony-person"])
+            .build();
+        button
+            .bind_property("active", &revealer, "reveal-child")
+            .build();
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .build();
+        root.append(&button);
+        root.append(&revealer);
+        self.people.append(&root);
         self.rows.borrow_mut().insert(
             peer,
             Person {
-                row,
-                speaking,
-                muted,
+                line,
+                root,
+                volume,
+                link: Cell::new(Link::Connecting),
             },
         );
-        self.nobody.set_visible(false);
+        self.show_count();
     }
 
     pub fn remove(&self, peer: PeerId) {
         if let Some(person) = self.rows.borrow_mut().remove(&peer) {
-            self.people.remove(&person.row);
+            self.people.remove(&person.root);
         }
-        self.nobody.set_visible(self.rows.borrow().is_empty());
+        self.show_count();
     }
 
-    /// Connection state under the name (host's list).
-    pub fn set_status(&self, peer: PeerId, status: &str) {
+    pub fn set_link(&self, peer: PeerId, link: Link) {
         if let Some(person) = self.rows.borrow().get(&peer) {
-            person.row.set_subtitle(status);
+            person.link.set(link);
+            person.line.set_status(match link {
+                Link::Connecting => "Conectando…",
+                Link::Connected => "",
+                Link::Unstable => "Conexão instável…",
+            });
+            if link != Link::Connected {
+                person.line.set_speaking(false);
+            }
+        }
+    }
+
+    /// Everyone's connection, for the summary at the bottom.
+    pub fn links(&self) -> Vec<Link> {
+        self.rows.borrow().values().map(|p| p.link.get()).collect()
+    }
+
+    /// The "AO VIVO" tag; `None` is ourselves.
+    pub fn set_live(&self, peer: Option<PeerId>, live: bool) {
+        match peer {
+            None => self.own.line.live.set_visible(live),
+            Some(peer) => {
+                if let Some(person) = self.rows.borrow().get(&peer) {
+                    person.line.live.set_visible(live);
+                }
+            }
         }
     }
 
@@ -153,25 +315,18 @@ impl VoicePanel {
             VoiceEvent::Speaking {
                 who: Speaker::Me,
                 speaking,
-            } => {
-                if self.mic.is_active() {
-                    self.mic
-                        .set_subtitle(if speaking { "Falando…" } else { "" });
-                }
-            }
+            } => self.own.show(&self.mic, speaking),
             VoiceEvent::Speaking {
                 who: Speaker::Peer(peer),
                 speaking,
             } => {
                 if let Some(person) = self.rows.borrow().get(&peer) {
-                    person
-                        .speaking
-                        .set_opacity(if speaking { 1.0 } else { QUIET_OPACITY });
+                    person.line.set_speaking(speaking);
                 }
             }
             VoiceEvent::Muted { peer, muted } => {
                 if let Some(person) = self.rows.borrow().get(&peer) {
-                    person.muted.set_visible(muted);
+                    person.line.muted.set_visible(muted);
                 }
             }
         }

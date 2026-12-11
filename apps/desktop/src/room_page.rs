@@ -1,11 +1,13 @@
-//! The room page, the same for whoever opened the room and whoever joined:
-//! the transmission in focus (big), a shelf with everyone sharing (watch,
-//! stop, focus, volume) and our own transmission, voice controls, the chat
-//! and the invite. UI text is pt-BR.
+//! The room page, the same for whoever opened the room and whoever joined: a
+//! sidebar (who is here, connection, sharing, our microphone) and, beside it,
+//! the stage (the transmission in focus, plus a thumbnail per person sharing)
+//! over the chat. The stage only exists while someone else shares. UI text is
+//! pt-BR.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -19,22 +21,30 @@ use crate::chat_panel::ChatPanel;
 use crate::room::{self, RoomOptions, RoomUpdate};
 use crate::share::{self, AudioChoice, ShareHandle, ShareOptions, ShareUpdate};
 use crate::sounds::{self, Sound};
-use crate::voice_panel::VoicePanel;
-use crate::window::{AudioControls, Ui, clamped, column, page, pill, unreachable_explanation};
+use crate::voice_panel::{Link, VoicePanel};
+use crate::widgets::{icon_button, label, live_badge, paragraph, section, text_button};
+use crate::window::{
+    AudioControls, Ui, clamped, column, row, set_margins, unreachable_explanation,
+};
 
-const STAGE_EMPTY: &str = "empty";
+const STAGE_HINT: &str = "hint";
 const STAGE_VIDEO: &str = "video";
-const THUMB_WIDTH: i32 = 208;
-const THUMB_HEIGHT: i32 = 117;
+const THUMB_WIDTH: i32 = 144;
+const THUMB_HEIGHT: i32 = 81;
+/// Height of the stage until the user drags the divider.
+const STAGE_HEIGHT: i32 = 340;
+const SIDEBAR_WIDTH: f64 = 250.0;
+/// In full screen, the controls over the video hide after this long without
+/// the pointer moving.
+const CONTROLS_IDLE: Duration = Duration::from_secs(3);
 
-/// Someone else's transmission on the shelf.
+/// Someone else's transmission: its thumbnail beside the stage.
 struct Tile {
-    card: gtk::Box,
+    button: gtk::Button,
     thumb: gtk::Picture,
     state: gtk::Label,
-    watch: gtk::Button,
-    focus: gtk::Button,
-    volume: gtk::Scale,
+    /// Kept here while another transmission has the stage's slider.
+    volume: f64,
     /// Created on the first "Assistir"; reused if they share again.
     sink: Option<gst::Element>,
     paintable: Option<gdk::Paintable>,
@@ -42,40 +52,63 @@ struct Tile {
     playing: bool,
 }
 
-/// Our own transmission on the shelf.
-struct OwnTile {
-    card: gtk::Box,
-    state: gtk::Label,
+/// The summary at the bottom of the sidebar.
+struct Summary {
+    icon: gtk::Image,
+    title: gtk::Label,
+    detail: gtk::Label,
 }
 
 struct Room {
     ui: Ui,
     controls: UnboundedSender<SessionControl>,
-    page: adw::NavigationPage,
     me: Cell<Option<PeerId>>,
     host: Cell<Option<PeerId>>,
     names: RefCell<HashMap<PeerId, String>>,
     banner: adw::Banner,
+    title: gtk::Label,
+    subtitle: gtk::Label,
     voice: VoicePanel,
+    summary: Summary,
     chat: ChatPanel,
-    invite: RefCell<Option<String>>,
-    invite_row: adw::ActionRow,
-    invite_group: adw::PreferencesGroup,
-    // The stage: the transmission in focus, or a hint.
-    stage: gtk::Stack,
-    empty: adw::StatusPage,
+    /// In the chat while it is empty.
+    hint_title: gtk::Label,
+    hint_text: gtk::Label,
     copy_invite: gtk::Button,
+    invite: RefCell<Option<String>>,
+    invite_button: gtk::Button,
+    // The stage: the transmission in focus, or a hint, and the thumbnails.
+    stage_area: gtk::Box,
+    stage: gtk::Stack,
+    stage_hint: gtk::Label,
+    stage_watch: gtk::Button,
+    frame: gtk::AspectFrame,
     picture: gtk::Picture,
+    stage_name: gtk::Label,
     stage_status: gtk::Label,
+    stage_controls: gtk::Revealer,
+    volume: gtk::Scale,
     focused: Cell<Option<PeerId>>,
-    // The shelf.
-    shelf: gtk::Box,
-    shelf_scroller: gtk::ScrolledWindow,
+    thumbs: gtk::Box,
+    thumbs_scroller: gtk::ScrolledWindow,
+    collapse: gtk::Button,
+    /// "Recolher" was clicked.
+    collapsed: Cell<bool>,
+    /// While collapsed: the stage's height before it.
+    open_height: Cell<Option<i32>>,
     tiles: RefCell<BTreeMap<PeerId, Tile>>,
-    own: OwnTile,
+    // What full screen hides.
+    paned: gtk::Paned,
+    split: adw::OverlaySplitView,
+    toolbar: adw::ToolbarView,
+    immersive: Cell<bool>,
+    /// Whether the sidebar showed before full screen.
+    had_sidebar: Cell<bool>,
+    fullscreen_handler: RefCell<Option<glib::SignalHandlerId>>,
     // Our sharing.
     share_button: gtk::Button,
     sharing_menu: gtk::Button,
+    sharing_watchers: gtk::Label,
     sharing_dialog: adw::Dialog,
     sharing_box: gtk::Box,
     share: RefCell<Option<ShareHandle>>,
@@ -90,6 +123,7 @@ struct Room {
 pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     let has_mic = options.microphone != Microphone::None;
     let creating = options.link.is_none();
+    let own_name = options.name.clone();
     let (tx, mut rx) = unbounded_channel();
     let handle = room::start(options, tx);
     ui.state.borrow_mut().stop = Some(handle.stop);
@@ -98,198 +132,319 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     // ---- stage
     let picture = gtk::Picture::builder()
         .content_fit(gtk::ContentFit::Contain)
+        .focusable(true)
         .hexpand(true)
         .vexpand(true)
         .build();
-    picture.add_css_class("video");
-    let stage_status = gtk::Label::builder()
+    let stage_status = label("", &["harmony-overlay-label"]);
+    stage_status.set_halign(gtk::Align::Center);
+    stage_status.set_valign(gtk::Align::Center);
+    let stage_name = label("", &["harmony-overlay-label"]);
+    let tags = row(6);
+    tags.append(&live_badge());
+    tags.append(&stage_name);
+    tags.set_halign(gtk::Align::Start);
+    tags.set_valign(gtk::Align::Start);
+    set_margins(&tags, 10, 10);
+    tags.set_can_target(false);
+
+    let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
+    volume.set_value(1.0);
+    volume.set_width_request(110);
+    volume.set_tooltip_text(Some("Volume do som desta transmissão"));
+    let stop_watching = icon_button("media-playback-stop-symbolic", "Parar de assistir");
+    let fullscreen = icon_button(
+        "view-fullscreen-symbolic",
+        "Tela cheia (duplo clique no vídeo)",
+    );
+    let bar = row(2);
+    bar.add_css_class("harmony-overlay-bar");
+    let volume_icon = gtk::Image::from_icon_name("audio-volume-high-symbolic");
+    volume_icon.set_margin_start(8);
+    bar.append(&volume_icon);
+    bar.append(&volume);
+    bar.append(&stop_watching);
+    bar.append(&fullscreen);
+    set_margins(&bar, 10, 10);
+    let stage_controls = gtk::Revealer::builder()
+        .child(&bar)
+        .transition_type(gtk::RevealerTransitionType::Crossfade)
+        .reveal_child(true)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::End)
+        .build();
+
+    let video = gtk::Overlay::builder()
+        .child(&picture)
+        .overflow(gtk::Overflow::Hidden)
+        .css_classes(["harmony-video"])
+        .build();
+    video.add_overlay(&stage_status);
+    video.add_overlay(&tags);
+    video.add_overlay(&stage_controls);
+    // Keeps the tags and controls on the picture, not on the empty sides.
+    let frame = gtk::AspectFrame::builder()
+        .ratio(16.0 / 9.0)
+        .obey_child(false)
+        .child(&video)
+        .build();
+
+    let stage_hint = label("", &["harmony-title"]);
+    let stage_watch = text_button("Assistir", true);
+    stage_watch.set_halign(gtk::Align::Center);
+    let hint = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
-        .css_classes(["osd", "title-2"])
+        .build();
+    hint.append(&stage_hint);
+    hint.append(&stage_watch);
+
+    let stage = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    stage.add_named(&hint, Some(STAGE_HINT));
+    stage.add_named(&frame, Some(STAGE_VIDEO));
+
+    let thumbs = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    let thumbs_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&thumbs)
+        .build();
+    let stage_row = row(12);
+    stage_row.append(&stage);
+    stage_row.append(&thumbs_scroller);
+    let collapse = gtk::Button::builder()
+        .label("Recolher")
+        .tooltip_text("Esconder ou mostrar as transmissões")
+        .halign(gtk::Align::Center)
+        .css_classes(["flat", "harmony-collapse"])
+        .build();
+    let stage_area = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["harmony-stage"])
         .visible(false)
         .build();
-    let video = gtk::Overlay::builder().child(&picture).build();
-    video.add_overlay(&stage_status);
-    let copy_invite = pill("Copiar o link do convite", false);
-    copy_invite.set_visible(false);
-    let empty = adw::StatusPage::builder()
-        .icon_name("video-display-symbolic")
-        .title(if creating {
+    stage_area.append(&stage_row);
+    stage_area.append(&collapse);
+
+    // ---- chat, with the hint it shows while empty
+    let chat = ChatPanel::new(&own_name, controls.clone());
+    let hint_title = label(
+        if creating {
             "Abrindo a sala…"
         } else {
             "Entrando na sala…"
-        })
-        .child(&copy_invite)
-        .vexpand(true)
-        .build();
-    let stage = gtk::Stack::builder()
-        .transition_type(gtk::StackTransitionType::Crossfade)
-        .vexpand(true)
-        .build();
-    stage.add_named(&empty, Some(STAGE_EMPTY));
-    stage.add_named(&video, Some(STAGE_VIDEO));
+        },
+        &["harmony-title"],
+    );
+    hint_title.set_halign(gtk::Align::Center);
+    let hint_text = paragraph("", &["harmony-muted"]);
+    hint_text.set_justify(gtk::Justification::Center);
+    hint_text.set_max_width_chars(52);
+    hint_text.set_xalign(0.5);
+    hint_text.set_visible(false);
+    let copy_invite = text_button("Copiar o link do convite", true);
+    copy_invite.set_halign(gtk::Align::Center);
+    copy_invite.set_margin_top(8);
+    copy_invite.set_visible(false);
+    chat.placeholder.append(&hint_title);
+    chat.placeholder.append(&hint_text);
+    chat.placeholder.append(&copy_invite);
 
-    // ---- shelf
-    let shelf = gtk::Box::builder()
-        .spacing(12)
-        .margin_top(6)
-        .margin_bottom(6)
-        .margin_start(12)
-        .margin_end(12)
+    let paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .start_child(&stage_area)
+        .end_child(&chat.root)
+        .resize_start_child(false)
+        .shrink_start_child(false)
+        .shrink_end_child(false)
+        .position(STAGE_HEIGHT)
         .build();
-    let shelf_scroller = gtk::ScrolledWindow::builder()
-        .vscrollbar_policy(gtk::PolicyType::Never)
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .child(&shelf)
-        .visible(false)
-        .build();
-    let own = own_tile();
-    shelf.append(&own.card);
-
     let banner = adw::Banner::new("");
     let main = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .build();
     main.append(&banner);
-    main.append(&stage);
-    main.append(&shelf_scroller);
+    main.append(&paned);
 
-    // ---- voice, invite, chat
-    let voice = VoicePanel::new("Na sala", "Só você por enquanto", has_mic, controls.clone());
-    let mic_toggle = gtk::ToggleButton::builder()
-        .icon_name("audio-input-microphone-symbolic")
-        .tooltip_text("Ligar ou desligar seu microfone")
-        .active(voice.has_mic())
-        .sensitive(voice.has_mic())
+    let show_sidebar = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Mostrar quem está na sala")
+        .visible(false)
         .build();
-    voice
-        .mic_switch()
-        .bind_property("active", &mic_toggle, "active")
+    let subtitle = label("", &["harmony-muted", "harmony-small"]);
+    let header = adw::HeaderBar::builder().show_title(false).build();
+    header.pack_start(&show_sidebar);
+    let chat_title = label("Chat da sala", &["heading"]);
+    chat_title.set_margin_start(6);
+    header.pack_start(&chat_title);
+    header.pack_start(&subtitle);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&main));
+
+    // ---- sidebar
+    let voice = VoicePanel::new(&own_name, has_mic, controls.clone());
+    set_margins(&voice.people, 12, 8);
+    let people_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&voice.people)
+        .build();
+
+    let summary = Summary {
+        icon: gtk::Image::from_icon_name("network-wireless-signal-excellent-symbolic"),
+        title: label("", &["heading", "harmony-small"]),
+        detail: label("", &["harmony-muted", "harmony-small"]),
+    };
+    let summary_texts = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .hexpand(true)
+        .build();
+    summary_texts.append(&summary.title);
+    summary_texts.append(&summary.detail);
+    let leave = icon_button("system-log-out-symbolic", "Sair da sala");
+    leave.add_css_class("harmony-bad");
+    let status_row = row(10);
+    status_row.append(&summary.icon);
+    status_row.append(&summary_texts);
+    status_row.append(&leave);
+
+    let share_button = text_button("Transmitir tela", false);
+    share_button.set_tooltip_text(Some("Mostrar sua tela para a sala"));
+    share_button.set_sensitive(false);
+    let sharing_menu = text_button("Transmitindo", false);
+    sharing_menu.add_css_class("destructive-action");
+    sharing_menu.set_tooltip_text(Some("Som da transmissão e parar"));
+    sharing_menu.set_visible(false);
+    let sharing_watchers = paragraph("", &["harmony-muted", "harmony-small"]);
+    sharing_watchers.set_visible(false);
+    let room_bar = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    room_bar.append(&status_row);
+    room_bar.append(&share_button);
+    room_bar.append(&sharing_menu);
+    room_bar.append(&sharing_watchers);
+    set_margins(&room_bar, 10, 12);
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    for bar in [&room_bar, &voice.own_bar] {
+        let section = gtk::Box::builder().css_classes(["harmony-footer"]).build();
+        bar.set_hexpand(true);
+        section.append(bar);
+        footer.append(&section);
+    }
+
+    let title = label(if creating { "Sua sala" } else { "Sala" }, &["heading"]);
+    title.set_margin_start(6);
+    let invite_button = icon_button("contact-new-symbolic", "Convidar para a sala");
+    invite_button.set_visible(false);
+    let side_header = adw::HeaderBar::builder().show_title(false).build();
+    side_header.pack_start(&title);
+    side_header.pack_end(&invite_button);
+    let sidebar = adw::ToolbarView::new();
+    sidebar.add_top_bar(&side_header);
+    sidebar.set_content(Some(&people_scroller));
+    sidebar.add_bottom_bar(&footer);
+
+    let split = adw::OverlaySplitView::builder()
+        .sidebar(&sidebar)
+        .content(&toolbar)
+        .min_sidebar_width(SIDEBAR_WIDTH)
+        .max_sidebar_width(SIDEBAR_WIDTH)
+        .build();
+    split
+        .bind_property("show-sidebar", &show_sidebar, "active")
         .bidirectional()
         .sync_create()
         .build();
-    // Connected after the binding's first sync: runs on real changes only.
-    mic_toggle.connect_active_notify(|button| {
-        button.set_icon_name(if button.is_active() {
-            "audio-input-microphone-symbolic"
-        } else {
-            "microphone-sensitivity-muted-symbolic"
-        });
-        sounds::play(if button.is_active() {
-            Sound::MicOn
-        } else {
-            Sound::MicOff
-        });
-    });
-    let copy = gtk::Button::builder()
-        .icon_name("edit-copy-symbolic")
-        .tooltip_text("Copiar o link")
-        .valign(gtk::Align::Center)
-        .css_classes(["flat"])
+    // In a narrow window the sidebar slides over the content instead.
+    let bin = adw::BreakpointBin::builder()
+        .width_request(340)
+        .height_request(300)
+        .child(&split)
         .build();
-    let invite_row = adw::ActionRow::builder()
-        .title("Link para chamar mais gente")
-        .subtitle_selectable(true)
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        720.0,
+        adw::LengthUnit::Sp,
+    ));
+    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+    narrow.add_setter(&show_sidebar, "visible", Some(&true.to_value()));
+    bin.add_breakpoint(narrow);
+    let page = adw::NavigationPage::builder()
+        .title("Sala")
+        .child(&bin)
+        .can_pop(false)
         .build();
-    invite_row.add_suffix(&copy);
-    let invite_group = adw::PreferencesGroup::builder()
-        .title("Convite")
-        .visible(false)
-        .build();
-    invite_group.add(&invite_row);
-    let popover_content = column(&[
-        invite_group.upcast_ref(),
-        voice.mic_group.upcast_ref(),
-        voice.people.upcast_ref(),
-    ]);
-    let people_dialog = panel_dialog("Pessoas", &clamped(&popover_content));
-    let people = gtk::Button::builder()
-        .icon_name("system-users-symbolic")
-        .tooltip_text("Quem está na sala, volumes e convite")
-        .build();
-    people.connect_clicked({
-        let window = ui.window.clone();
-        move |_| people_dialog.present(Some(&window))
-    });
-    let chat = ChatPanel::new(&main, controls.clone(), creating);
 
-    // ---- sharing
-    let share_button = gtk::Button::builder()
-        .label("Transmitir")
-        .tooltip_text("Mostrar sua tela para a sala")
-        .css_classes(["suggested-action"])
-        .sensitive(false)
-        .build();
+    // ---- our transmission, live
     let sharing_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
         .build();
+    set_margins(&sharing_box, 12, 12);
     let sharing_dialog = panel_dialog("Transmitindo", &sharing_box);
-    let sharing_menu = gtk::Button::builder()
-        .label("Transmitindo")
-        .tooltip_text("Som da transmissão e parar")
-        .css_classes(["destructive-action"])
-        .visible(false)
-        .build();
     sharing_menu.connect_clicked({
         let window = ui.window.clone();
         let dialog = sharing_dialog.clone();
         move |_| dialog.present(Some(&window))
     });
 
-    // ---- header
-    let leave = gtk::Button::builder().label("Sair").build();
-    let fullscreen = gtk::Button::builder()
-        .icon_name("view-fullscreen-symbolic")
-        .tooltip_text("Tela cheia (duplo clique no vídeo)")
-        .build();
-    let header = adw::HeaderBar::new();
-    header.pack_start(&leave);
-    header.pack_end(&fullscreen);
-    header.pack_end(&chat.toggle);
-    header.pack_end(&people);
-    header.pack_end(&mic_toggle);
-    header.pack_end(&share_button);
-    header.pack_end(&sharing_menu);
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&header);
-    toolbar.set_content(Some(&chat.split));
-    let page = page(
-        if creating { "Sua sala" } else { "Sala" },
-        None,
-        &toolbar,
-        false,
-    );
-
     let room = Rc::new(Room {
         ui: ui.clone(),
         controls,
-        page: page.clone(),
         me: Cell::new(None),
         host: Cell::new(None),
         names: RefCell::default(),
         banner,
+        title,
+        subtitle,
         voice,
+        summary,
         chat,
-        invite: RefCell::default(),
-        invite_row,
-        invite_group,
-        stage,
-        empty,
+        hint_title,
+        hint_text,
         copy_invite: copy_invite.clone(),
+        invite: RefCell::default(),
+        invite_button: invite_button.clone(),
+        stage_area,
+        stage,
+        stage_hint,
+        stage_watch: stage_watch.clone(),
+        frame,
         picture: picture.clone(),
+        stage_name,
         stage_status,
+        stage_controls,
+        volume: volume.clone(),
         focused: Cell::new(None),
-        shelf,
-        shelf_scroller: shelf_scroller.clone(),
+        thumbs,
+        thumbs_scroller,
+        collapse: collapse.clone(),
+        collapsed: Cell::new(false),
+        open_height: Cell::new(None),
         tiles: RefCell::default(),
-        own,
+        paned,
+        split,
+        toolbar,
+        immersive: Cell::new(false),
+        had_sidebar: Cell::new(true),
+        fullscreen_handler: RefCell::default(),
         share_button: share_button.clone(),
         sharing_menu,
+        sharing_watchers,
         sharing_dialog,
         sharing_box,
         share: RefCell::default(),
@@ -298,18 +453,28 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         watchers: RefCell::default(),
         reconnecting: Cell::new(false),
     });
+    room.refresh_people();
 
-    // ---- wiring
-    for button in [&copy, &copy_invite] {
-        button.connect_clicked({
-            let room = room.clone();
-            move |button| room.copy_invite(button)
-        });
-    }
-    share_button.connect_clicked({
-        let room = room.clone();
-        move |_| share_dialog(&room)
-    });
+    // ---- wiring (weak: the event loop below keeps the room alive)
+    copy_invite.connect_clicked(on_click(&room, |room, button| room.copy_invite(button)));
+    invite_button.connect_clicked(on_click(&room, |room, _| invite_dialog(room)));
+    share_button.connect_clicked(on_click(&room, |room, _| share_dialog(room)));
+    stage_watch.connect_clicked(on_click(&room, |room, _| {
+        let first = room.tiles.borrow().keys().next().copied();
+        if let Some(peer) = first {
+            room.open_tile(peer);
+        }
+    }));
+    stop_watching.connect_clicked(on_click(&room, |room, _| {
+        if let Some(peer) = room.focused.get() {
+            room.unwatch(peer);
+        }
+    }));
+    fullscreen.connect_clicked(on_click(&room, |room, _| room.toggle_fullscreen()));
+    collapse.connect_clicked(on_click(&room, |room, _| {
+        room.collapsed.set(!room.collapsed.get());
+        room.refresh_stage();
+    }));
     leave.connect_clicked({
         let ui = ui.clone();
         move |button| {
@@ -319,45 +484,52 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
             }
         }
     });
-    let toggle_fullscreen = {
-        let window = ui.window.clone();
-        let toolbar = toolbar.clone();
-        let shelf = shelf_scroller.clone();
-        let room = room.clone();
-        move || {
-            let full = !window.is_fullscreen();
-            window.set_fullscreened(full);
-            toolbar.set_reveal_top_bars(!full);
-            shelf.set_visible(!full && room.shelf_has_cards());
+    volume.connect_value_changed({
+        let room = Rc::downgrade(&room);
+        move |scale| {
+            if let Some(room) = room.upgrade() {
+                room.set_volume(scale.value());
+            }
         }
-    };
-    fullscreen.connect_clicked({
-        let toggle = toggle_fullscreen.clone();
-        move |_| toggle()
     });
     let double_click = gtk::GestureClick::new();
     double_click.connect_pressed({
-        let toggle = toggle_fullscreen.clone();
+        let room = Rc::downgrade(&room);
         move |_, presses, _, _| {
-            if presses == 2 {
-                toggle();
+            if presses == 2
+                && let Some(room) = room.upgrade()
+            {
+                room.toggle_fullscreen();
             }
         }
     });
     picture.add_controller(double_click);
+    show_controls_on_motion(&video, &room);
     let keys = gtk::EventControllerKey::new();
     keys.connect_key_pressed({
-        let window = ui.window.clone();
-        let toggle = toggle_fullscreen;
+        let room = Rc::downgrade(&room);
         move |_, key, _, _| {
-            if key == gdk::Key::Escape && window.is_fullscreen() {
-                toggle();
+            if key == gdk::Key::Escape
+                && let Some(room) = room.upgrade()
+                && room.immersive.get()
+            {
+                room.ui.window.set_fullscreened(false);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         }
     });
-    toolbar.add_controller(keys);
+    page.add_controller(keys);
+    // Also when the desktop itself changes it (F11, a window menu).
+    let handler = ui.window.connect_fullscreened_notify({
+        let room = Rc::downgrade(&room);
+        move |_| {
+            if let Some(room) = room.upgrade() {
+                room.refresh_layout();
+            }
+        }
+    });
+    *room.fullscreen_handler.borrow_mut() = Some(handler);
 
     glib::spawn_future_local({
         let room = room.clone();
@@ -412,26 +584,24 @@ impl Room {
                 sounds::play(if self.reconnecting.replace(false) {
                     Sound::Reconnected
                 } else {
+                    self.chat.focus_entry();
                     Sound::YouJoined
                 });
                 self.me.set(Some(me));
                 self.host.set(Some(host));
                 self.share_button.set_sensitive(true);
                 if let Some(invite) = invite {
-                    self.invite_row.set_subtitle(&invite);
-                    self.invite_group.set_visible(true);
+                    self.invite_button.set_visible(true);
                     self.copy_invite.set_visible(true);
                     *self.invite.borrow_mut() = Some(invite);
                 }
                 if me == host {
                     self.hide_banner();
-                    self.page.set_title("Sua sala");
-                    self.ui
-                        .toast("Sala aberta: mande o link do convite para quem vai participar");
+                    self.title.set_label("Sua sala");
                 } else {
                     self.show_banner("Conectando à sala…");
                 }
-                self.refresh_stage();
+                self.refresh_people();
             }
             RoomEvent::PeerJoined {
                 peer,
@@ -439,10 +609,12 @@ impl Room {
                 arrived,
             } => {
                 if Some(peer) == self.host.get() && !self.is_host() {
-                    self.page.set_title(&format!("Sala de {name}"));
+                    self.title.set_label(&format!("Sala de {name}"));
                 }
                 self.voice.add(peer, &name);
-                self.voice.set_status(peer, "Conectando…");
+                self.voice.set_link(peer, Link::Connecting);
+                self.voice
+                    .set_live(Some(peer), self.tiles.borrow().contains_key(&peer));
                 if arrived && !self.reconnecting.get() {
                     sounds::play(Sound::PeerJoined);
                 }
@@ -452,6 +624,7 @@ impl Room {
                     self.chat.set_name(peer, &name);
                 }
                 self.names.borrow_mut().insert(peer, name);
+                self.refresh_people();
             }
             RoomEvent::PeerLeft { peer } => {
                 if !self.reconnecting.get() {
@@ -462,15 +635,18 @@ impl Room {
                 self.remove_tile(peer);
                 self.watchers.borrow_mut().remove(&peer);
                 self.refresh_own();
+                self.refresh_people();
             }
             RoomEvent::PeerConnected { peer } => {
-                self.voice.set_status(peer, "Conectado");
+                self.voice.set_link(peer, Link::Connected);
+                self.refresh_people();
                 if Some(peer) == self.host.get() {
                     self.hide_banner();
                 }
             }
             RoomEvent::PeerInterrupted { peer } => {
-                self.voice.set_status(peer, "Conexão instável…");
+                self.voice.set_link(peer, Link::Unstable);
+                self.refresh_people();
                 if Some(peer) == self.host.get() && !self.is_host() {
                     self.show_banner("Conexão instável com a sala…");
                 }
@@ -489,6 +665,7 @@ impl Room {
                         Sound::ShareEnded
                     });
                 }
+                self.voice.set_live(Some(peer), sharing);
                 if sharing {
                     self.add_tile(peer);
                 } else {
@@ -525,8 +702,13 @@ impl Room {
             }
             RoomEvent::Voice(event) => self.voice.update(&event),
             RoomEvent::Chat(event) => {
-                if matches!(event, ChatEvent::Received { .. }) {
+                if let ChatEvent::Received { from, text } = &event {
                     sounds::play(Sound::Message);
+                    // Full screen hides the chat.
+                    if self.immersive.get() {
+                        let start: String = text.chars().take(80).collect();
+                        self.ui.toast(&format!("{}: {start}", self.name(*from)));
+                    }
                 }
                 self.chat.update(&event);
             }
@@ -534,6 +716,9 @@ impl Room {
     }
 
     fn finished(&self, result: Result<RoomEnd, String>) {
+        if let Some(handler) = self.fullscreen_handler.borrow_mut().take() {
+            self.ui.window.disconnect(handler);
+        }
         if self.ui.window.is_fullscreen() {
             self.ui.window.set_fullscreened(false);
         }
@@ -559,6 +744,64 @@ impl Room {
         self.ui.session_over();
     }
 
+    /// The head count, the summary in the sidebar and the empty chat's hint.
+    fn refresh_people(&self) {
+        let (count, links) = (self.voice.count(), self.voice.links());
+        self.subtitle.set_label(&match count {
+            1 => "mensagens não ficam guardadas".to_owned(),
+            n => format!("{n} pessoas · mensagens não ficam guardadas"),
+        });
+
+        let connected = links.iter().filter(|l| **l == Link::Connected).count();
+        let (class, title, detail) = if self.me.get().is_none() {
+            ("harmony-warn", "Conectando…", String::new())
+        } else if links.is_empty() {
+            ("harmony-good", "Sala aberta", "Só você por enquanto".into())
+        } else if links.contains(&Link::Unstable) {
+            (
+                "harmony-warn",
+                "Conexão instável",
+                people_connected(connected),
+            )
+        } else if connected < links.len() {
+            ("harmony-warn", "Conectando…", people_connected(connected))
+        } else {
+            ("harmony-good", "Voz conectada", people_connected(connected))
+        };
+        for widget in [
+            self.summary.icon.upcast_ref::<gtk::Widget>(),
+            self.summary.title.upcast_ref(),
+        ] {
+            widget.remove_css_class("harmony-good");
+            widget.remove_css_class("harmony-warn");
+            widget.add_css_class(class);
+        }
+        self.summary.title.set_label(title);
+        self.summary.detail.set_visible(!detail.is_empty());
+        self.summary.detail.set_label(&detail);
+
+        if self.me.get().is_none() {
+            return;
+        }
+        let (title, text) = if links.is_empty() {
+            (
+                "Só você na sala",
+                "Mande o link do convite para quem vai participar. Até 5 pessoas, com voz, \
+                 chat e telas compartilhadas.",
+            )
+        } else {
+            (
+                "Nenhuma mensagem ainda",
+                "As mensagens vão direto para quem está na sala e não ficam guardadas.",
+            )
+        };
+        self.hint_title.set_label(title);
+        self.hint_text.set_label(text);
+        self.hint_text.set_visible(true);
+        self.copy_invite
+            .set_visible(links.is_empty() && self.invite.borrow().is_some());
+    }
+
     // ------------------------------------------------------------ tiles ----
 
     fn add_tile(self: &Rc<Self>, peer: PeerId) {
@@ -566,99 +809,48 @@ impl Room {
             return;
         }
         let thumb = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::Contain)
+            .content_fit(gtk::ContentFit::Cover)
+            .build();
+        // Gives the size; the picture on top only fills it.
+        let base = gtk::Box::builder()
             .width_request(THUMB_WIDTH)
             .height_request(THUMB_HEIGHT)
-            .visible(false)
             .build();
-        thumb.add_css_class("video");
-        let name = gtk::Label::builder()
-            .label(format!("Tela de {}", self.name(peer)))
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .css_classes(["heading"])
+        let state = label("Assistir", &["harmony-small"]);
+        state.set_halign(gtk::Align::Center);
+        state.set_valign(gtk::Align::Center);
+        let name = label(&self.name(peer), &["harmony-overlay-label"]);
+        name.set_halign(gtk::Align::Start);
+        name.set_valign(gtk::Align::End);
+        set_margins(&name, 4, 4);
+        let overlay = gtk::Overlay::builder()
+            .child(&base)
+            .overflow(gtk::Overflow::Hidden)
             .build();
-        let state = gtk::Label::builder()
-            .label("Transmitindo")
-            .xalign(0.0)
-            .css_classes(["dim-label", "caption"])
+        overlay.add_overlay(&thumb);
+        overlay.add_overlay(&state);
+        overlay.add_overlay(&name);
+        let button = gtk::Button::builder()
+            .child(&overlay)
+            .tooltip_text(format!("Assistir à tela de {}", self.name(peer)))
+            .css_classes(["harmony-tile"])
             .build();
-        let watch = gtk::Button::builder()
-            .label("Assistir")
-            .css_classes(["suggested-action"])
-            .build();
-        let focus = gtk::Button::builder()
-            .label("Destacar")
-            .tooltip_text("Mostrar esta tela grande")
-            .visible(false)
-            .build();
-        let buttons = gtk::Box::builder().spacing(6).build();
-        buttons.append(&watch);
-        buttons.append(&focus);
-        let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
-        volume.set_value(1.0);
-        volume.add_mark(1.0, gtk::PositionType::Bottom, None);
-        volume.set_tooltip_text(Some("Volume do som desta transmissão"));
-        volume.set_visible(false);
-        let card = card();
-        card.append(&thumb);
-        card.append(&name);
-        card.append(&state);
-        card.append(&buttons);
-        card.append(&volume);
-        self.shelf.append(&card);
-
-        watch.connect_clicked({
-            let room = Rc::downgrade(self);
-            move |_| {
-                if let Some(room) = room.upgrade() {
-                    room.toggle_watch(peer);
-                }
-            }
-        });
-        focus.connect_clicked({
-            let room = Rc::downgrade(self);
-            move |_| {
-                if let Some(room) = room.upgrade() {
-                    room.focus(Some(peer));
-                }
-            }
-        });
-        let click = gtk::GestureClick::new();
-        click.connect_pressed({
-            let room = Rc::downgrade(self);
-            move |_, _, _, _| {
-                if let Some(room) = room.upgrade() {
-                    room.focus(Some(peer));
-                }
-            }
-        });
-        thumb.add_controller(click);
-        volume.connect_value_changed({
-            let controls = self.controls.clone();
-            move |scale| {
-                let _ = controls.send(SessionControl::SetTransmissionVolume {
-                    peer,
-                    volume: scale.value(),
-                });
-            }
-        });
+        button.connect_clicked(on_click(self, move |room, _| room.open_tile(peer)));
+        self.thumbs.append(&button);
         self.tiles.borrow_mut().insert(
             peer,
             Tile {
-                card,
+                button,
                 thumb,
                 state,
-                watch,
-                focus,
-                volume,
+                volume: 1.0,
                 sink: None,
                 paintable: None,
                 watching: false,
                 playing: false,
             },
         );
-        self.refresh_shelf();
+        self.refresh_tiles();
         self.refresh_stage();
     }
 
@@ -666,60 +858,72 @@ impl Room {
         let Some(tile) = self.tiles.borrow_mut().remove(&peer) else {
             return;
         };
-        self.shelf.remove(&tile.card);
+        self.thumbs.remove(&tile.button);
         if self.focused.get() == Some(peer) {
             self.focus(self.next_focus());
         }
-        self.refresh_shelf();
+        self.refresh_tiles();
         self.refresh_stage();
     }
 
-    fn toggle_watch(&self, peer: PeerId) {
-        let watching = {
-            let mut tiles = self.tiles.borrow_mut();
-            let Some(tile) = tiles.get_mut(&peer) else {
-                return;
-            };
-            if tile.watching {
-                tile.watching = false;
-                tile.playing = false;
-                false
-            } else {
-                if tile.sink.is_none() {
-                    // The sink hands frames to GTK through a paintable
-                    // created here, on the main thread.
-                    match gst::ElementFactory::make("gtk4paintablesink").build() {
-                        Ok(sink) => {
-                            tile.paintable = Some(sink.property::<gdk::Paintable>("paintable"));
-                            tile.sink = Some(sink);
-                        }
-                        Err(err) => {
-                            drop(tiles);
-                            self.ui
-                                .error("Não foi possível abrir o vídeo", &err.to_string());
-                            return;
-                        }
-                    }
-                }
-                tile.watching = true;
-                let _ = self.controls.send(SessionControl::Watch {
-                    peer,
-                    sink: tile.sink.clone(),
-                });
-                true
-            }
+    /// Puts someone's transmission on the stage, watching it if needed.
+    fn open_tile(self: &Rc<Self>, peer: PeerId) {
+        let watching = self.tiles.borrow().get(&peer).map(|t| t.watching);
+        match watching {
+            Some(false) => self.watch(peer),
+            Some(true) => {}
+            None => return,
+        }
+        self.collapsed.set(false);
+        self.focus(Some(peer));
+    }
+
+    fn watch(self: &Rc<Self>, peer: PeerId) {
+        let mut tiles = self.tiles.borrow_mut();
+        let Some(tile) = tiles.get_mut(&peer) else {
+            return;
         };
-        if watching {
-            self.set_tile_state(peer, "Conectando…");
-            if self.focused.get().is_none() {
-                self.focus(Some(peer));
+        if tile.sink.is_none() {
+            // The sink hands frames to GTK through a paintable created here,
+            // on the main thread.
+            match gst::ElementFactory::make("gtk4paintablesink").build() {
+                Ok(sink) => {
+                    let paintable = sink.property::<gdk::Paintable>("paintable");
+                    paintable.connect_invalidate_size({
+                        let room = Rc::downgrade(self);
+                        move |_| {
+                            if let Some(room) = room.upgrade() {
+                                room.fit_frame();
+                            }
+                        }
+                    });
+                    tile.paintable = Some(paintable);
+                    tile.sink = Some(sink);
+                }
+                Err(err) => {
+                    drop(tiles);
+                    self.ui
+                        .error("Não foi possível abrir o vídeo", &err.to_string());
+                    return;
+                }
             }
-        } else {
-            let _ = self.controls.send(SessionControl::Unwatch(peer));
-            self.set_tile_state(peer, "Transmitindo");
-            if self.focused.get() == Some(peer) {
-                self.focus(self.next_focus());
-            }
+        }
+        tile.watching = true;
+        tile.state.set_label("Conectando…");
+        let _ = self.controls.send(SessionControl::Watch {
+            peer,
+            sink: tile.sink.clone(),
+        });
+    }
+
+    fn unwatch(&self, peer: PeerId) {
+        if let Some(tile) = self.tiles.borrow_mut().get_mut(&peer) {
+            tile.watching = false;
+            tile.playing = false;
+        }
+        let _ = self.controls.send(SessionControl::Unwatch(peer));
+        if self.focused.get() == Some(peer) {
+            self.focus(self.next_focus());
         }
         self.refresh_tiles();
         self.refresh_stage();
@@ -732,22 +936,13 @@ impl Room {
                 if let Some(tile) = self.tiles.borrow_mut().get_mut(&peer) {
                     tile.playing = true;
                 }
-                self.set_tile_state(peer, "Assistindo");
-                self.refresh_tiles();
+                self.set_tile_state(peer, "");
             }
             WatchState::Interrupted => self.set_tile_state(peer, "Conexão instável…"),
             WatchState::Ended(why) => {
-                let was_watching = match self.tiles.borrow_mut().get_mut(&peer) {
-                    Some(tile) => {
-                        let was = tile.watching;
-                        tile.watching = false;
-                        tile.playing = false;
-                        was
-                    }
-                    None => false,
-                };
-                if was_watching {
-                    self.set_tile_state(peer, "Transmitindo");
+                if let Some(tile) = self.tiles.borrow_mut().get_mut(&peer) {
+                    tile.watching = false;
+                    tile.playing = false;
                 }
                 if self.focused.get() == Some(peer) {
                     self.focus(self.next_focus());
@@ -762,9 +957,9 @@ impl Room {
                         .toast(&format!("A transmissão de {} falhou", self.name(peer))),
                     WatchEnd::Stopped => {}
                 }
-                self.refresh_tiles();
             }
         }
+        self.refresh_tiles();
         self.refresh_stage();
     }
 
@@ -785,109 +980,177 @@ impl Room {
     }
 
     fn focus(&self, peer: Option<PeerId>) {
-        let paintable = peer.and_then(|peer| {
+        let found = peer.and_then(|peer| {
             self.tiles
                 .borrow()
                 .get(&peer)
                 .filter(|tile| tile.watching)
-                .and_then(|tile| tile.paintable.clone())
+                .and_then(|tile| Some((tile.paintable.clone()?, tile.volume)))
         });
-        let peer = paintable.as_ref().and(peer);
+        let peer = found.as_ref().and(peer);
         self.focused.set(peer);
-        self.picture.set_paintable(paintable.as_ref());
-        if let Some(peer) = peer {
-            self.page
-                .set_title(&format!("Assistindo a {}", self.name(peer)));
+        self.picture
+            .set_paintable(found.as_ref().map(|(paintable, _)| paintable));
+        if let (Some(peer), Some((_, volume))) = (peer, &found) {
+            self.stage_name
+                .set_label(&format!("Tela de {}", self.name(peer)));
+            self.volume.set_value(*volume);
+            self.fit_frame();
         }
         self.refresh_tiles();
         self.refresh_stage();
     }
 
-    /// Thumbnails, buttons and volumes follow each tile's state.
+    /// The stage's slider moved: it belongs to the transmission in focus.
+    fn set_volume(&self, volume: f64) {
+        let Some(peer) = self.focused.get() else {
+            return;
+        };
+        if let Some(tile) = self.tiles.borrow_mut().get_mut(&peer)
+            && (tile.volume - volume).abs() > f64::EPSILON
+        {
+            tile.volume = volume;
+            let _ = self
+                .controls
+                .send(SessionControl::SetTransmissionVolume { peer, volume });
+        }
+    }
+
+    /// The frame takes the picture's shape.
+    fn fit_frame(&self) {
+        if let Some(paintable) = self.picture.paintable() {
+            let ratio = paintable.intrinsic_aspect_ratio();
+            if ratio > 0.0 {
+                #[allow(clippy::cast_possible_truncation)]
+                self.frame.set_ratio(ratio as f32);
+            }
+        }
+    }
+
+    /// Thumbnails follow each tile's state.
     fn refresh_tiles(&self) {
         let focused = self.focused.get();
         for (peer, tile) in self.tiles.borrow().iter() {
-            let in_focus = focused == Some(*peer);
-            tile.watch
-                .set_label(if tile.watching { "Parar" } else { "Assistir" });
-            if tile.watching {
-                tile.watch.remove_css_class("suggested-action");
-            } else {
-                tile.watch.add_css_class("suggested-action");
+            if !tile.watching {
+                tile.state.set_label("Assistir");
             }
-            tile.focus.set_visible(tile.watching && !in_focus);
-            tile.volume.set_visible(tile.watching);
-            let thumb = tile.watching && !in_focus;
-            tile.thumb
-                .set_paintable(if thumb { tile.paintable.as_ref() } else { None });
-            tile.thumb.set_visible(thumb);
-            if in_focus && tile.playing {
-                tile.state.set_label("Em destaque");
+            tile.state.set_visible(!tile.state.label().is_empty());
+            tile.thumb.set_paintable(if tile.watching {
+                tile.paintable.as_ref()
+            } else {
+                None
+            });
+            if focused == Some(*peer) {
+                tile.button.add_css_class("focused");
+            } else {
+                tile.button.remove_css_class("focused");
             }
         }
     }
 
-    fn shelf_has_cards(&self) -> bool {
-        !self.tiles.borrow().is_empty() || self.own.card.is_visible()
-    }
-
-    fn refresh_shelf(&self) {
-        self.shelf_scroller
-            .set_visible(self.shelf_has_cards() && !self.ui.window.is_fullscreen());
-        self.refresh_tiles();
-    }
-
-    /// The big area: the transmission in focus, or what to do.
+    /// The area over the chat: the transmission in focus, or who is sharing.
     fn refresh_stage(&self) {
-        if let Some(peer) = self.focused.get() {
-            let (watching, playing) = self
-                .tiles
-                .borrow()
-                .get(&peer)
-                .map_or((false, false), |t| (t.watching, t.playing));
-            if watching {
+        let (count, first) = {
+            let tiles = self.tiles.borrow();
+            (tiles.len(), tiles.keys().next().copied())
+        };
+        self.stage_area.set_visible(count > 0);
+        let playing = self
+            .focused
+            .get()
+            .and_then(|peer| self.tiles.borrow().get(&peer).map(|t| t.playing));
+        match (playing, first) {
+            (Some(playing), _) => {
                 self.stage.set_visible_child_name(STAGE_VIDEO);
                 self.stage_status.set_label("Conectando…");
                 self.stage_status.set_visible(!playing);
-                return;
             }
+            (None, Some(first)) => {
+                self.stage.set_visible_child_name(STAGE_HINT);
+                self.stage_hint.set_label(&if count == 1 {
+                    format!("{} está transmitindo", self.name(first))
+                } else {
+                    format!("{count} pessoas transmitindo: escolha uma tela ao lado")
+                });
+                self.stage_watch.set_visible(count == 1);
+            }
+            (None, None) => {}
         }
-        self.stage.set_visible_child_name(STAGE_EMPTY);
-        if self.me.get().is_none() {
-            return;
+        self.refresh_layout();
+    }
+
+    // ------------------------------------------------------ full screen ----
+
+    fn toggle_fullscreen(&self) {
+        let window = &self.ui.window;
+        window.set_fullscreened(!window.is_fullscreen());
+    }
+
+    /// In full screen only the transmission in focus shows; everything else
+    /// comes back with the window, or if there is nothing left to watch.
+    fn refresh_layout(&self) {
+        let full = self.ui.window.is_fullscreen();
+        let immersive = full && self.focused.get().is_some();
+        let changed = self.immersive.replace(immersive) != immersive;
+        if changed {
+            if immersive {
+                self.had_sidebar.set(self.split.shows_sidebar());
+                self.split.set_show_sidebar(false);
+                self.stage_area.add_css_class("harmony-immersive");
+                self.picture.grab_focus();
+            } else {
+                self.split.set_show_sidebar(self.had_sidebar.get());
+                self.stage_area.remove_css_class("harmony-immersive");
+                self.stage_controls.set_reveal_child(true);
+                if full {
+                    self.ui.window.set_fullscreened(false);
+                }
+            }
+            self.toolbar.set_reveal_top_bars(!immersive);
+            self.chat.root.set_visible(!immersive);
+            self.collapse.set_visible(!immersive);
         }
-        let someone_shares = !self.tiles.borrow().is_empty();
-        let (title, description) = if someone_shares {
-            (
-                "Escolha uma tela",
-                "Clique em Assistir, embaixo, na tela de quem você quer ver. Dá para assistir \
-                 a mais de uma: uma fica em destaque.",
-            )
-        } else if self.names.borrow().is_empty() {
-            (
-                "Só você na sala",
-                "Mande o link do convite para quem vai participar. Até 5 pessoas, com voz, \
-                 chat e telas compartilhadas.",
-            )
+
+        let collapsed = self.collapsed.get() && !immersive;
+        // With a single transmission the stage is enough.
+        let several = self.tiles.borrow().len() > 1;
+        self.stage.set_visible(!collapsed);
+        self.thumbs_scroller
+            .set_visible(!collapsed && !immersive && several);
+        match (collapsed, self.open_height.get()) {
+            (true, None) => {
+                self.open_height.set(Some(self.paned.position()));
+                // As small as it goes: only the button that brings it back.
+                self.paned.set_position(0);
+            }
+            (false, Some(height)) => {
+                self.open_height.set(None);
+                self.paned.set_position(height);
+            }
+            _ => {}
+        }
+        self.collapse.set_label(if collapsed {
+            "Mostrar as transmissões"
         } else {
-            (
-                "Ninguém está transmitindo",
-                "Clique em Transmitir, no alto, para mostrar sua tela. Todos podem transmitir \
-                 ao mesmo tempo.",
-            )
-        };
-        self.empty.set_title(title);
-        self.empty.set_description(Some(description));
+            "Recolher"
+        });
+        let margin = if immersive { 0 } else { 12 };
+        if let Some(row) = self.stage.parent() {
+            row.set_margin_top(if collapsed { 0 } else { margin });
+            row.set_margin_start(margin);
+            row.set_margin_end(margin);
+        }
     }
 
     // -------------------------------------------------------------- own ----
 
     fn own_sharing(&self, sharing: bool, error: Option<String>) {
-        self.share_button.set_label("Transmitir");
+        self.share_button.set_label("Transmitir tela");
         self.share_button.set_sensitive(true);
         self.share_button.set_visible(!sharing);
         self.sharing_menu.set_visible(sharing);
-        self.own.card.set_visible(sharing);
+        self.sharing_watchers.set_visible(sharing);
+        self.voice.set_live(None, sharing);
         if sharing {
             self.show_live_audio();
         } else {
@@ -905,7 +1168,6 @@ impl Room {
             }
         }
         self.refresh_own();
-        self.refresh_shelf();
     }
 
     /// The audio choice, live, plus "Parar" in the sharing menu.
@@ -917,8 +1179,10 @@ impl Room {
                 let _ = sender.send(choice);
             });
         }
-        let stop = pill("Parar de transmitir", false);
+        let stop = text_button("Parar de transmitir", false);
         stop.add_css_class("destructive-action");
+        stop.set_margin_start(12);
+        stop.set_margin_end(12);
         stop.connect_clicked({
             let controls = self.controls.clone();
             let dialog = self.sharing_dialog.clone();
@@ -949,38 +1213,61 @@ impl Room {
             let names: Vec<String> = watchers.iter().map(|p| self.name(*p)).collect();
             format!("Assistindo: {}", names.join(", "))
         };
-        self.own.state.set_label(&text);
+        self.sharing_watchers.set_label(&text);
     }
 }
 
-/// A shelf card; children go inside its padding.
-fn card() -> gtk::Box {
-    gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .width_request(THUMB_WIDTH + 24)
-        .margin_top(6)
-        .margin_bottom(6)
-        .css_classes(["card", "harmony-tile"])
-        .build()
+/// A click handler that does not keep the room alive.
+fn on_click(
+    room: &Rc<Room>,
+    action: impl Fn(&Rc<Room>, &gtk::Button) + 'static,
+) -> impl Fn(&gtk::Button) + 'static {
+    let room = Rc::downgrade(room);
+    move |button| {
+        if let Some(room) = room.upgrade() {
+            action(&room, button);
+        }
+    }
 }
 
-fn own_tile() -> OwnTile {
-    let card = card();
-    let title = gtk::Label::builder()
-        .label("Sua tela")
-        .xalign(0.0)
-        .css_classes(["heading"])
-        .build();
-    let state = gtk::Label::builder()
-        .xalign(0.0)
-        .wrap(true)
-        .css_classes(["dim-label", "caption"])
-        .build();
-    card.append(&title);
-    card.append(&state);
-    card.set_visible(false);
-    OwnTile { card, state }
+fn people_connected(count: usize) -> String {
+    match count {
+        0 => "Ninguém conectado ainda".into(),
+        1 => "1 conexão direta".into(),
+        n => format!("{n} conexões diretas"),
+    }
+}
+
+/// In full screen the controls over the video hide while the pointer rests.
+fn show_controls_on_motion(video: &gtk::Overlay, room: &Rc<Room>) {
+    let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
+    let motion = gtk::EventControllerMotion::new();
+    motion.connect_motion({
+        let room = Rc::downgrade(room);
+        move |_, _, _| {
+            let Some(strong) = room.upgrade() else {
+                return;
+            };
+            strong.stage_controls.set_reveal_child(true);
+            if let Some(source) = pending.borrow_mut().take() {
+                source.remove();
+            }
+            let hide = {
+                let room = room.clone();
+                let pending = pending.clone();
+                move || {
+                    pending.borrow_mut().take();
+                    if let Some(room) = room.upgrade()
+                        && room.immersive.get()
+                    {
+                        room.stage_controls.set_reveal_child(false);
+                    }
+                }
+            };
+            *pending.borrow_mut() = Some(glib::timeout_add_local_once(CONTROLS_IDLE, hide));
+        }
+    });
+    video.add_controller(motion);
 }
 
 /// A panel drawn inside the window. Not a popover: on Wayland that is a
@@ -998,21 +1285,69 @@ fn panel_dialog(title: &str, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
         .build()
 }
 
+/// The invite link, to copy.
+fn invite_dialog(room: &Rc<Room>) {
+    let Some(invite) = room.invite.borrow().clone() else {
+        return;
+    };
+    let link = gtk::Entry::builder()
+        .text(&invite)
+        .editable(false)
+        .hexpand(true)
+        .css_classes(["harmony-field"])
+        .build();
+    link.update_property(&[gtk::accessible::Property::Label("Link do convite")]);
+    let copy = text_button("Copiar", true);
+    copy.connect_clicked(on_click(room, |room, button| room.copy_invite(button)));
+    let line = row(8);
+    line.append(&link);
+    line.append(&copy);
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+    content.append(&section("Link do convite"));
+    content.append(&line);
+    content.append(&paragraph(
+        "Vale enquanto a sala estiver aberta, para até 5 pessoas. Quem abrir o link precisa \
+         do Harmony instalado.",
+        &["harmony-muted", "harmony-small"],
+    ));
+    set_margins(&content, 16, 20);
+    panel_dialog("Convidar para a sala", &content).present(Some(&room.ui.window));
+}
+
 /// Asks what to share (sound, quality), then the system's own dialog asks
 /// which screen or window.
 fn share_dialog(room: &Rc<Room>) {
-    let quality = adw::ComboRow::builder()
-        .title("Qualidade")
-        .subtitle("720p pesa menos na internet")
-        .model(&gtk::StringList::new(&["720p", "1080p"]))
-        .selected(1)
+    let low = gtk::ToggleButton::builder()
+        .label("720p")
+        .hexpand(true)
         .build();
-    let group = adw::PreferencesGroup::new();
-    group.add(&quality);
+    let high = gtk::ToggleButton::builder()
+        .label("1080p")
+        .hexpand(true)
+        .group(&low)
+        .active(true)
+        .build();
+    let sizes = row(0);
+    sizes.add_css_class("harmony-segmented");
+    sizes.append(&low);
+    sizes.append(&high);
+    let quality = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .build();
+    quality.append(&section("Resolução"));
+    quality.append(&sizes);
+    quality.append(&paragraph(
+        "720p pesa menos na internet. Cada pessoa que assiste recebe uma cópia sua.",
+        &["harmony-muted", "harmony-small"],
+    ));
     let audio = AudioControls::new(&room.audio_choice.borrow());
-    let start = pill("Escolher a tela", true);
+    let start = text_button("Escolher a tela", true);
     let content = column(&[
-        group.upcast_ref(),
+        quality.upcast_ref(),
         audio.group.upcast_ref(),
         audio.apps.upcast_ref(),
         start.upcast_ref(),
@@ -1021,9 +1356,8 @@ fn share_dialog(room: &Rc<Room>) {
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(&clamped(&content)));
     let dialog = adw::Dialog::builder()
-        .title("Transmitir")
+        .title("Transmitir tela")
         .content_width(520)
-        .content_height(560)
         .child(&toolbar)
         .build();
     dialog.connect_closed({
@@ -1048,7 +1382,7 @@ fn share_dialog(room: &Rc<Room>) {
             room.share_button.set_label("Preparando…");
             let options = ShareOptions {
                 audio: choice,
-                max_height: if quality.selected() == 0 { 720 } else { 1080 },
+                max_height: if low.is_active() { 720 } else { 1080 },
             };
             let (tx, mut rx) = unbounded_channel();
             *room.share.borrow_mut() = Some(share::start(options, room.controls.clone(), tx));
@@ -1065,7 +1399,7 @@ fn share_dialog(room: &Rc<Room>) {
                             }
                             ShareUpdate::Failed(message) => {
                                 room.share.borrow_mut().take();
-                                room.share_button.set_label("Transmitir");
+                                room.share_button.set_label("Transmitir tela");
                                 room.share_button.set_sensitive(true);
                                 room.ui.error("Não deu para transmitir", &message);
                             }

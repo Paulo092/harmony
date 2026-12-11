@@ -1,6 +1,5 @@
-//! The window: home (Criar uma sala / Entrar numa sala), the pages that ask
-//! for a name and microphone, and the room itself (see [`crate::room_page`]).
-//! UI text is pt-BR.
+//! The window: home (name, microphone, then join a room or open one) and the
+//! room itself (see [`crate::room_page`]). UI text is pt-BR.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,9 +16,13 @@ use harmony_audio_patchbay::{AppKey, AudioApp, AudioInput, Patchbay};
 use crate::room::RoomOptions;
 use crate::room_page::room_page;
 use crate::share::AudioChoice;
+use crate::widgets::{self, label, paragraph, section, text_button};
 
 const HOME: &str = "home";
 const MAX_NAME_CHARS: usize = 32;
+/// The line between the halves of the home card, by how they are placed.
+const SECOND_BESIDE: &str = "harmony-beside";
+const SECOND_BELOW: &str = "harmony-below";
 
 /// Shared by the pages: the running session, if any.
 #[derive(Default)]
@@ -45,8 +48,10 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Harmony")
-        .default_width(960)
-        .default_height(640)
+        .default_width(1180)
+        .default_height(760)
+        .width_request(360)
+        .height_request(360)
         .content(&toasts)
         .build();
     let ui = Ui {
@@ -56,7 +61,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
         state: Rc::default(),
     };
 
-    nav.add(&home_page(&ui));
+    nav.add(&home_page(&ui, link.as_deref()));
     window.connect_close_request({
         let ui = ui.clone();
         move |_| {
@@ -76,7 +81,6 @@ pub fn build(app: &adw::Application, link: Option<String>) {
 
     // Opened from an invite: straight into the room, as clicking it would.
     if let Some(link) = link {
-        nav.push(&join_page(&ui, Some(&link)));
         let name = valid_name(&default_name()).unwrap_or_else(|| "Convidado".into());
         let options = RoomOptions {
             link: Some(link),
@@ -95,7 +99,10 @@ impl Ui {
     }
 
     pub(crate) fn toast(&self, text: &str) {
-        self.toasts.add_toast(adw::Toast::new(text));
+        // Toasts may carry people's names: never as markup.
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        self.toasts.add_toast(toast);
     }
 
     /// Back to the home page once a session is over.
@@ -115,47 +122,228 @@ impl Ui {
 
 // ---------------------------------------------------------------- home ----
 
-fn home_page(ui: &Ui) -> adw::NavigationPage {
-    let create = pill("Criar uma sala", true);
-    let join = pill("Entrar numa sala", false);
-    let buttons = gtk::Box::builder()
+/// One card: who you are on top, then "Entrar numa sala" beside "Criar sala"
+/// (stacked in a narrow window). `link`: an invite to fill in.
+fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
+    // ---- who you are
+    let name = gtk::Entry::builder()
+        .text(default_name())
+        .max_length(i32::try_from(MAX_NAME_CHARS).unwrap_or(i32::MAX))
+        .width_chars(16)
+        .valign(gtk::Align::Center)
+        .css_classes(["harmony-field"])
+        .build();
+    name.update_property(&[gtk::accessible::Property::Label("Seu nome")]);
+    let avatar = widgets::avatar(&name.text(), None, 32);
+    name.connect_changed({
+        let avatar = avatar.clone();
+        move |name| avatar.set_label(&widgets::initial(&name.text()))
+    });
+    let brand = label("HARMONY", &["harmony-brand"]);
+    brand.set_hexpand(true);
+    let top = row(12);
+    if let Some(logo) = app_logo() {
+        let logo = gtk::Image::from_paintable(Some(&logo));
+        logo.set_pixel_size(40);
+        top.append(&logo);
+    }
+    top.append(&brand);
+    top.append(&avatar);
+    top.append(&name);
+    set_margins(&top, 20, 24);
+
+    let mic = MicPicker::new();
+    let mic_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    mic_list.append(&mic.row);
+    set_margins(&mic_list, 16, 24);
+
+    // ---- join
+    let link_entry = gtk::Entry::builder()
+        .text(link.unwrap_or_default())
+        .placeholder_text("https://…")
+        .css_classes(["harmony-field"])
+        .build();
+    link_entry.update_property(&[gtk::accessible::Property::Label("Link do convite")]);
+    let join = text_button("Entrar", true);
+    let join_side = home_side(
+        "Entrar numa sala",
+        "Cole o link que te mandaram.",
+        &[
+            section("Link do convite").upcast_ref(),
+            link_entry.upcast_ref(),
+        ],
+        &join,
+    );
+
+    // ---- create
+    let create = text_button("Criar sala", false);
+    let create_side = home_side(
+        "Criar sala",
+        "Você recebe um link para convidar até 4 pessoas. A sala fica aberta enquanto você \
+         estiver nela.",
+        &[],
+        &create,
+    );
+
+    create_side.add_css_class(SECOND_BESIDE);
+    let sides = gtk::Box::builder().homogeneous(true).build();
+    sides.append(&join_side);
+    sides.append(&create_side);
+
+    let panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .halign(gtk::Align::Center)
+        .css_classes(["harmony-panel"])
         .build();
-    buttons.append(&create);
-    buttons.append(&join);
+    panel.append(&top);
+    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    panel.append(&mic_list);
+    panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    panel.append(&sides);
+    let footnote = paragraph(
+        "Voz, telas e mensagens vão criptografadas direto entre os participantes.",
+        &["harmony-muted", "harmony-small"],
+    );
+    footnote.set_justify(gtk::Justification::Center);
+    footnote.set_xalign(0.5);
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(16)
+        .valign(gtk::Align::Center)
+        .build();
+    content.append(&panel);
+    content.append(&footnote);
+    set_margins(&content, 24, 16);
+    let clamp = adw::Clamp::builder()
+        .maximum_size(820)
+        .child(&content)
+        .build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&clamp)
+        .build();
 
-    let status = adw::StatusPage::builder().title("Harmony");
-    let status = match app_logo() {
-        Some(logo) => status.paintable(&logo),
-        None => status.icon_name("video-display-symbolic"),
+    let bin = adw::BreakpointBin::builder()
+        .width_request(340)
+        .height_request(200)
+        .child(&scroller)
+        .build();
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        640.0,
+        adw::LengthUnit::Sp,
+    ));
+    narrow.add_setter(
+        &sides,
+        "orientation",
+        Some(&gtk::Orientation::Vertical.to_value()),
+    );
+    narrow.add_setter(&brand, "visible", Some(&false.to_value()));
+    narrow.add_setter(&sides, "homogeneous", Some(&false.to_value()));
+    narrow.add_setter(
+        &create_side,
+        "css-classes",
+        Some(&vec![SECOND_BELOW.to_owned()].to_value()),
+    );
+    bin.add_breakpoint(narrow);
+
+    // ---- wiring
+    let enter = {
+        let ui = ui.clone();
+        let mic = mic.clone();
+        move |link: Option<String>| {
+            let Some(name) = valid_name(&name.text()) else {
+                ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
+                return;
+            };
+            let options = RoomOptions {
+                link,
+                name,
+                microphone: mic.choice(),
+            };
+            ui.nav.push(&room_page(&ui, options));
+        }
     };
-    let status = status
-        .description(
-            "Uma sala para até 5 pessoas, com voz, chat e telas compartilhadas, \
-             direto entre os computadores.",
-        )
-        .child(&buttons)
-        .build();
-
     create.connect_clicked({
-        let ui = ui.clone();
-        move |_| ui.nav.push(&create_page(&ui))
+        let enter = enter.clone();
+        move |_| enter(None)
     });
+    let join_room = {
+        let ui = ui.clone();
+        let entry = link_entry.clone();
+        move || {
+            let link = entry.text().trim().to_owned();
+            if link.is_empty() {
+                ui.error("Falta o link", "Cole o link do convite.");
+                return;
+            }
+            enter(Some(link));
+        }
+    };
     join.connect_clicked({
-        let ui = ui.clone();
-        move |_| ui.nav.push(&join_page(&ui, None))
+        let join_room = join_room.clone();
+        move |_| join_room()
     });
-    page("Harmony", Some(HOME), &status, true)
+    link_entry.connect_activate(move |_| join_room());
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    toolbar.set_content(Some(&bin));
+    let page = adw::NavigationPage::builder()
+        .title("Harmony")
+        .tag(HOME)
+        .child(&toolbar)
+        .build();
+    page.add_css_class("harmony-home");
+    // The list of microphones is only kept up to date while it shows.
+    page.connect_showing({
+        let mic = mic.clone();
+        move |_| mic.watch()
+    });
+    page.connect_shown(move |_| {
+        link_entry.grab_focus();
+    });
+    page.connect_hidden(move |_| mic.stop_watching());
+    page
 }
 
-/// The app icon, rasterised at twice the page's 128 px so it stays sharp on
+/// Half of the home card: what it does, its fields, and the button at the
+/// bottom (aligned with the other half's).
+fn home_side(
+    title: &str,
+    description: &str,
+    fields: &[&gtk::Widget],
+    button: &gtk::Button,
+) -> gtk::Box {
+    let side = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .hexpand(true)
+        .build();
+    side.append(&label(title, &["harmony-title"]));
+    side.append(&paragraph(description, &["harmony-muted"]));
+    for (i, field) in fields.iter().enumerate() {
+        if i == 0 {
+            field.set_margin_top(8);
+        }
+        side.append(*field);
+    }
+    button.set_vexpand(true);
+    button.set_valign(gtk::Align::End);
+    button.set_margin_top(16);
+    side.append(button);
+    side.add_css_class("harmony-side");
+    side
+}
+
+/// The app icon, rasterised well above the size shown so it stays sharp on
 /// HiDPI screens. `None` if the SVG loader (librsvg) is missing.
 fn app_logo() -> Option<gtk::gdk::Paintable> {
     use gtk::{gdk, gdk_pixbuf, gio};
     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(crate::APP_ICON));
-    match gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, 256, 256, true, gio::Cancellable::NONE)
+    match gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, 128, 128, true, gio::Cancellable::NONE)
     {
         Ok(pixbuf) => Some(gdk::Texture::for_pixbuf(&pixbuf).upcast()),
         Err(err) => {
@@ -163,44 +351,6 @@ fn app_logo() -> Option<gtk::gdk::Paintable> {
             None
         }
     }
-}
-
-fn create_page(ui: &Ui) -> adw::NavigationPage {
-    let name = adw::EntryRow::builder()
-        .title("Seu nome")
-        .text(default_name())
-        .build();
-    let mic = MicPicker::new();
-    let group = adw::PreferencesGroup::builder()
-        .description(
-            "A sala fica aberta enquanto você estiver nela. Depois de criar, mande o link \
-             para quem vai participar.",
-        )
-        .build();
-    group.add(&name);
-    group.add(&mic.row);
-    let create = pill("Criar sala", true);
-    let content = column(&[group.upcast_ref(), create.upcast_ref()]);
-
-    create.connect_clicked({
-        let ui = ui.clone();
-        let mic = mic.clone();
-        move |_| {
-            let Some(name) = valid_name(&name.text()) else {
-                ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
-                return;
-            };
-            let options = RoomOptions {
-                link: None,
-                name,
-                microphone: mic.choice(),
-            };
-            ui.nav.push(&room_page(&ui, options));
-        }
-    });
-    let page = page("Criar uma sala", None, &clamped(&content), true);
-    page.connect_hidden(move |_| mic.stop_watching());
-    page
 }
 
 // --------------------------------------------------------------- audio ----
@@ -228,9 +378,10 @@ impl AudioControls {
     pub(crate) fn new(initial: &AudioChoice) -> Self {
         let mode = adw::ComboRow::builder()
             .title("Som")
+            .subtitle("O do Harmony nunca entra")
             .model(&gtk::StringList::new(&[
                 "Sem áudio",
-                "Todo o computador (menos o Harmony)",
+                "Todo o computador",
                 "Só os apps escolhidos",
             ]))
             .selected(match initial {
@@ -243,7 +394,7 @@ impl AudioControls {
         group.add(&mode);
         let apps = adw::PreferencesGroup::builder()
             .title("Apps")
-            .description("Aparecem os apps tocando som agora. O Harmony nunca entra.")
+            .description("Aparecem os apps tocando som agora.")
             .visible(mode.selected() == MODE_ONLY)
             .build();
         let chosen: BTreeSet<AppKey> = match initial {
@@ -344,6 +495,7 @@ impl AudioControls {
                 listed.sort_by_key(|a| a.name.to_lowercase());
                 for app in listed {
                     let row = adw::SwitchRow::builder()
+                        .use_markup(false)
                         .title(&app.name)
                         .active(chosen.contains(&app.key))
                         .build();
@@ -373,51 +525,6 @@ impl AudioControls {
     }
 }
 
-// ---------------------------------------------------------------- join ----
-
-fn join_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
-    let link_row = adw::EntryRow::builder()
-        .title("Link do convite")
-        .text(link.unwrap_or_default())
-        .build();
-    let name = adw::EntryRow::builder()
-        .title("Seu nome")
-        .text(default_name())
-        .build();
-    let mic = MicPicker::new();
-    let group = adw::PreferencesGroup::new();
-    group.add(&link_row);
-    group.add(&name);
-    group.add(&mic.row);
-    let join = pill("Entrar", true);
-    let content = column(&[group.upcast_ref(), join.upcast_ref()]);
-
-    join.connect_clicked({
-        let ui = ui.clone();
-        let mic = mic.clone();
-        move |_| {
-            let link = link_row.text().trim().to_owned();
-            if link.is_empty() {
-                ui.error("Falta o link", "Cole o link do convite.");
-                return;
-            }
-            let Some(name) = valid_name(&name.text()) else {
-                ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
-                return;
-            };
-            let options = RoomOptions {
-                link: Some(link),
-                name,
-                microphone: mic.choice(),
-            };
-            ui.nav.push(&room_page(&ui, options));
-        }
-    });
-    let page = page("Entrar numa sala", None, &clamped(&content), true);
-    page.connect_hidden(move |_| mic.stop_watching());
-    page
-}
-
 // ------------------------------------------------------------- helpers ----
 
 /// Why a direct connection never opened, and what to try (pt-BR).
@@ -440,47 +547,52 @@ const MIC_FIXED: u32 = 2;
 /// "Microfone" choice: the system default, none (listen only), or one of
 /// the capture sources PipeWire has right now (kept up to date).
 #[derive(Clone)]
-pub(crate) struct MicPicker {
-    pub(crate) row: adw::ComboRow,
+struct MicPicker {
+    row: adw::ComboRow,
     model: gtk::StringList,
     /// Listed after the fixed entries, in the same order.
     inputs: Rc<RefCell<Vec<AudioInput>>>,
-    /// Feeds the list; dropped when the page goes away.
+    /// Feeds the list; only while the page shows.
     watcher: Rc<RefCell<Option<Patchbay>>>,
 }
 
 impl MicPicker {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let model = gtk::StringList::new(&["Microfone padrão do sistema", "Nenhum (só ouvir)"]);
         let row = adw::ComboRow::builder()
             .title("Microfone")
             .subtitle("Para conversar na sala")
             .model(&model)
             .build();
-        let picker = Self {
+        Self {
             row,
             model,
             inputs: Rc::default(),
             watcher: Rc::default(),
-        };
+        }
+    }
 
+    /// Follows the system's microphones until [`Self::stop_watching`].
+    fn watch(&self) {
+        if self.watcher.borrow().is_some() {
+            return;
+        }
         let (tx, mut rx) = unbounded_channel::<Vec<AudioInput>>();
         match Patchbay::watch_inputs(move |inputs| {
             let _ = tx.send(inputs);
         }) {
-            Ok(watcher) => *picker.watcher.borrow_mut() = Some(watcher),
+            Ok(watcher) => *self.watcher.borrow_mut() = Some(watcher),
             // The fixed entries still work.
             Err(err) => tracing::warn!("cannot list microphones: {err}"),
         }
         glib::spawn_future_local({
-            let picker = picker.clone();
+            let picker = self.clone();
             async move {
                 while let Some(inputs) = rx.recv().await {
                     picker.show(inputs);
                 }
             }
         });
-        picker
     }
 
     /// Replaces the listed sources, keeping the current choice when that
@@ -521,42 +633,16 @@ impl MicPicker {
     }
 }
 
-/// A page with a header bar (only the home and setup pages can go back).
-pub(crate) fn page(
-    title: &str,
-    tag: Option<&str>,
-    child: &impl IsA<gtk::Widget>,
-    can_pop: bool,
-) -> adw::NavigationPage {
-    let content: gtk::Widget = if child.is::<adw::ToolbarView>() {
-        child.clone().upcast()
-    } else {
-        let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&adw::HeaderBar::new());
-        toolbar.set_content(Some(child));
-        toolbar.upcast()
-    };
-    let page = adw::NavigationPage::builder()
-        .title(title)
-        .child(&content)
-        .can_pop(can_pop)
-        .build();
-    if let Some(tag) = tag {
-        page.set_tag(Some(tag));
-    }
-    page
+/// A horizontal box.
+pub(crate) fn row(spacing: i32) -> gtk::Box {
+    gtk::Box::new(gtk::Orientation::Horizontal, spacing)
 }
 
-pub(crate) fn pill(label: &str, suggested: bool) -> gtk::Button {
-    let button = gtk::Button::builder()
-        .label(label)
-        .halign(gtk::Align::Center)
-        .css_classes(["pill"])
-        .build();
-    if suggested {
-        button.add_css_class("suggested-action");
-    }
-    button
+pub(crate) fn set_margins(widget: &impl IsA<gtk::Widget>, vertical: i32, horizontal: i32) {
+    widget.set_margin_top(vertical);
+    widget.set_margin_bottom(vertical);
+    widget.set_margin_start(horizontal);
+    widget.set_margin_end(horizontal);
 }
 
 pub(crate) fn column(children: &[&gtk::Widget]) -> gtk::Box {
@@ -578,6 +664,7 @@ pub(crate) fn clamped(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let clamp = adw::Clamp::builder().maximum_size(560).child(child).build();
     gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
         .child(&clamp)
         .build()
 }

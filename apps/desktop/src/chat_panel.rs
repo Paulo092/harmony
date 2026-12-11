@@ -1,10 +1,11 @@
-//! The room's text chat as a side panel next to a page's content: messages
-//! (plain text, never markup) and an entry. Nothing is kept after the
-//! session; who joins later does not see earlier messages.
+//! The room's text chat: messages (plain text, never markup) and an entry.
+//! Nothing is kept after the session; who joins later does not see earlier
+//! messages.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::glib;
@@ -12,39 +13,49 @@ use harmony_media::session::{ChatEvent, SessionControl};
 use harmony_protocol::{MAX_TEXT_CHARS, PeerId};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::widgets::{avatar, icon_button, label, paragraph, person_color};
+use crate::window::{row, set_margins};
+
+const AVATAR: i32 = 40;
+/// Messages from the same person within this time share one header.
+const GROUP_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// The last message shown, while the next one may still join its group.
+struct Group {
+    /// `None`: ourselves.
+    author: Option<PeerId>,
+    started: Instant,
+    texts: gtk::Box,
+}
+
 #[derive(Clone)]
 pub struct ChatPanel {
-    /// The page's content with the chat beside it; put this in the page.
-    pub split: adw::OverlaySplitView,
-    /// Shows and hides the chat; goes in the header bar.
-    pub toggle: gtk::ToggleButton,
+    pub root: gtk::Box,
+    /// Shown while there are no messages; the room page fills it in.
+    pub placeholder: gtk::Box,
+    own_name: Rc<str>,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
+    entry: gtk::Entry,
     names: Rc<RefCell<HashMap<PeerId, String>>>,
-    unread: Rc<Cell<u32>>,
+    group: Rc<RefCell<Option<Group>>>,
 }
 
 impl ChatPanel {
-    pub fn new(
-        content: &impl IsA<gtk::Widget>,
-        controls: UnboundedSender<SessionControl>,
-        shown: bool,
-    ) -> Self {
+    pub fn new(own_name: &str, controls: UnboundedSender<SessionControl>) -> Self {
+        let placeholder = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .halign(gtk::Align::Center)
+            .build();
+        set_margins(&placeholder, 24, 24);
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
-            .css_classes(["navigation-sidebar"])
+            .valign(gtk::Align::Center)
+            .vexpand(true)
             .build();
-        list.set_placeholder(Some(
-            &gtk::Label::builder()
-                .label("Nenhuma mensagem ainda.\nAs mensagens vão direto para quem está na sala e não ficam guardadas.")
-                .wrap(true)
-                .justify(gtk::Justification::Center)
-                .margin_top(24)
-                .margin_start(12)
-                .margin_end(12)
-                .css_classes(["dim-label"])
-                .build(),
-        ));
+        list.set_placeholder(Some(&placeholder));
+        set_margins(&list, 12, 16);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -52,55 +63,27 @@ impl ChatPanel {
             .build();
 
         let entry = gtk::Entry::builder()
-            .placeholder_text("Mensagem para a sala")
+            .placeholder_text("Conversar na sala")
             .max_length(i32::try_from(MAX_TEXT_CHARS).unwrap_or(i32::MAX))
             .hexpand(true)
             .build();
-        let send = gtk::Button::builder().label("Enviar").build();
-        let input = gtk::Box::builder()
-            .spacing(6)
-            .margin_top(6)
-            .margin_bottom(6)
-            .margin_start(6)
-            .margin_end(6)
-            .build();
-        input.append(&entry);
-        input.append(&send);
+        entry.update_property(&[gtk::accessible::Property::Label("Mensagem")]);
+        let send = icon_button("document-send-symbolic", "Enviar");
+        let compose = row(4);
+        compose.add_css_class("harmony-compose");
+        compose.append(&entry);
+        compose.append(&send);
+        compose.set_margin_start(16);
+        compose.set_margin_end(16);
+        compose.set_margin_bottom(16);
 
-        let sidebar = gtk::Box::builder()
+        let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
+            .css_classes(["harmony-chat"])
             .build();
-        sidebar.append(&scroller);
-        sidebar.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        sidebar.append(&input);
+        root.append(&scroller);
+        root.append(&compose);
 
-        let split = adw::OverlaySplitView::builder()
-            .content(content)
-            .sidebar(&sidebar)
-            .sidebar_position(gtk::PackType::End)
-            .min_sidebar_width(260.0)
-            .max_sidebar_width(360.0)
-            .show_sidebar(shown)
-            .build();
-        let toggle = gtk::ToggleButton::builder()
-            .label("Chat")
-            .tooltip_text("Mostrar ou esconder o chat da sala")
-            .active(shown)
-            .build();
-        toggle
-            .bind_property("active", &split, "show-sidebar")
-            .bidirectional()
-            .sync_create()
-            .build();
-
-        let panel = Self {
-            split,
-            toggle,
-            list,
-            scroller,
-            names: Rc::default(),
-            unread: Rc::default(),
-        };
         let submit = {
             let entry = entry.clone();
             move || {
@@ -116,18 +99,20 @@ impl ChatPanel {
             move |_| submit()
         });
         send.connect_clicked(move |_| submit());
-        panel.toggle.connect_active_notify({
-            let panel = panel.clone();
-            let entry = entry.clone();
-            move |toggle| {
-                if toggle.is_active() {
-                    panel.unread.set(0);
-                    panel.show_unread();
-                    entry.grab_focus();
-                }
-            }
-        });
-        panel
+        Self {
+            root,
+            placeholder,
+            own_name: own_name.into(),
+            list,
+            scroller,
+            entry,
+            names: Rc::default(),
+            group: Rc::default(),
+        }
+    }
+
+    pub fn focus_entry(&self) {
+        self.entry.grab_focus();
     }
 
     /// Someone arrived; says so in the chat the first time.
@@ -158,109 +143,104 @@ impl ChatPanel {
         match event {
             ChatEvent::Sent { text, delivered } => {
                 let note = (*delivered == 0).then_some("Ninguém conectado recebeu");
-                self.message("Você", text, note);
+                self.message(None, text, note);
             }
             ChatEvent::Rejected { reason } => self.notice(reason),
-            ChatEvent::Received { from, text } => {
-                let name = self
-                    .names
-                    .borrow()
-                    .get(from)
-                    .cloned()
-                    .unwrap_or_else(|| "Alguém".into());
-                self.message(&name, text, None);
-                if !self.toggle.is_active() {
-                    self.unread.set(self.unread.get() + 1);
-                    self.show_unread();
-                }
-            }
+            ChatEvent::Received { from, text } => self.message(Some(*from), text, None),
         }
     }
 
-    fn message(&self, author: &str, text: &str, note: Option<&str>) {
+    fn message(&self, author: Option<PeerId>, text: &str, note: Option<&str>) {
+        let body = paragraph(text, &[]);
+        body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        body.set_selectable(true);
+        let texts = self
+            .group
+            .borrow()
+            .as_ref()
+            .filter(|g| g.author == author && g.started.elapsed() < GROUP_WINDOW)
+            .map(|g| g.texts.clone());
+        let texts = texts.unwrap_or_else(|| self.start_group(author));
+        texts.append(&body);
+        if let Some(note) = note {
+            texts.append(&label(note, &["harmony-warn", "harmony-small"]));
+        }
+        self.follow();
+    }
+
+    /// A new block with avatar, name and time; returns where the texts go.
+    fn start_group(&self, author: Option<PeerId>) -> gtk::Box {
+        let name = match author {
+            None => self.own_name.to_string(),
+            Some(peer) => self
+                .names
+                .borrow()
+                .get(&peer)
+                .cloned()
+                .unwrap_or_else(|| "Alguém".into()),
+        };
         let time = glib::DateTime::now_local()
             .ok()
             .and_then(|now| now.format("%H:%M").ok())
             .map(|t| t.to_string())
             .unwrap_or_default();
-        let header = gtk::Box::builder().spacing(6).build();
-        header.append(
-            &gtk::Label::builder()
-                .label(author)
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["heading"])
-                .build(),
-        );
-        header.append(
-            &gtk::Label::builder()
-                .label(&time)
-                .css_classes(["dim-label", "caption"])
-                .build(),
-        );
-        let body = gtk::Label::builder()
-            .label(text)
-            .use_markup(false)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .xalign(0.0)
-            .selectable(true)
-            .build();
-        let row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(2)
-            .margin_top(4)
-            .margin_bottom(4)
-            .build();
-        row.append(&header);
-        row.append(&body);
-        if let Some(note) = note {
-            row.append(
-                &gtk::Label::builder()
-                    .label(note)
-                    .xalign(0.0)
-                    .css_classes(["dim-label", "caption"])
-                    .build(),
-            );
+        let name_label = label(&name, &["harmony-author"]);
+        if let Some(peer) = author {
+            name_label.add_css_class(&person_color(peer));
         }
-        self.append(&row);
+        let header = row(8);
+        header.append(&name_label);
+        let time = label(&time, &["harmony-muted", "harmony-small"]);
+        time.set_valign(gtk::Align::Baseline);
+        header.append(&time);
+
+        let texts = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(3)
+            .hexpand(true)
+            .build();
+        texts.append(&header);
+        let picture = avatar(&name, author, AVATAR);
+        picture.set_valign(gtk::Align::Start);
+        let block = row(14);
+        block.append(&picture);
+        block.append(&texts);
+        set_margins(&block, 7, 0);
+        self.append(&block);
+        *self.group.borrow_mut() = Some(Group {
+            author,
+            started: Instant::now(),
+            texts: texts.clone(),
+        });
+        texts
     }
 
     fn notice(&self, text: &str) {
-        let label = gtk::Label::builder()
-            .label(text)
-            .wrap(true)
-            .justify(gtk::Justification::Center)
-            .margin_top(2)
-            .margin_bottom(2)
-            .css_classes(["dim-label", "caption"])
-            .build();
-        self.append(&label);
+        let notice = paragraph(text, &["harmony-muted", "harmony-small"]);
+        notice.set_margin_start(AVATAR + 14);
+        notice.set_margin_top(4);
+        notice.set_margin_bottom(4);
+        self.append(&notice);
+        self.group.borrow_mut().take();
+        self.follow();
     }
 
     fn append(&self, child: &impl IsA<gtk::Widget>) {
         let row = gtk::ListBoxRow::builder()
             .activatable(false)
+            .focusable(false)
             .child(child)
             .build();
+        // The hint sits in the middle; messages pile up from the bottom.
+        self.list.set_valign(gtk::Align::End);
         self.list.append(&row);
-        // Follow the conversation once the new row has its size.
+    }
+
+    /// Follows the conversation once the new text has its size.
+    fn follow(&self) {
         let adjustment = self.scroller.vadjustment();
         glib::idle_add_local_once(move || {
             adjustment.set_value(adjustment.upper() - adjustment.page_size());
         });
-    }
-
-    fn show_unread(&self) {
-        match self.unread.get() {
-            0 => {
-                self.toggle.set_label("Chat");
-                self.toggle.remove_css_class("suggested-action");
-            }
-            n => {
-                self.toggle.set_label(&format!("Chat ({n})"));
-                self.toggle.add_css_class("suggested-action");
-            }
-        }
     }
 }
