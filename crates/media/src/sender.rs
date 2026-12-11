@@ -3,7 +3,8 @@
 //! send-only `webrtcbin` (a connection of its own, apart from the mesh).
 //!
 //! ```text
-//! video src → videorate → videoscale → videoconvert → caps → valve → queue
+//! video src → (portal: square pixels) → videorate → videoscale
+//!           → videoconvert → caps → valve → queue
 //!           → h264 enc → rtph264pay → tee ─┬→ watcher bin
 //! audio src → audioconvert → audioresample → caps → valve → queue
 //!           → opusenc → rtpopuspay → tee ──┘
@@ -329,8 +330,15 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
     let valve = closed_valve()?;
     let encoder = config.encoder.make(config.bitrate_kbps, config.fps)?;
     let tee = make_with("tee", &[("allow-not-linked", "true")])?;
-    let chain = [
-        src,
+    let mut chain = vec![src];
+    if matches!(config.video, VideoSource::Portal { .. }) {
+        // The compositor does not report a pixel aspect ratio. When the
+        // picture has to be scaled, videoscale accepts any and pipewiresrc
+        // picks the smallest, 1/2147483647: "Error calculating the output
+        // scaled size - integer overflow". Screens have square pixels.
+        chain.push(capsfilter("video/x-raw,pixel-aspect-ratio=1/1")?);
+    }
+    chain.extend([
         make("videorate")?,
         make("videoscale")?,
         make("videoconvert")?,
@@ -351,7 +359,7 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
             "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload={VIDEO_PT}"
         ))?,
         tee.clone(),
-    ];
+    ]);
     pipeline.add_many(&chain)?;
     gst::Element::link_many(&chain)?;
     Ok(Shared {
