@@ -45,6 +45,10 @@ pub const REQUIREMENTS: &[Requirement] = &[
     req("cancelamento de eco da voz", &["webrtcdsp"], false),
     req("indicador de quem fala", &["level"], false),
     req("sons da interface", &["wavparse"], false),
+    req("vídeos no chat", &["playbin"], false),
+    req("vídeos MP4 no chat", &["qtdemux"], false),
+    req("vídeos WebM/MKV no chat", &["matroskademux"], false),
+    req("som dos vídeos no chat", &["pulsesink"], false),
     req("captura no X11 sem portal", &["ximagesrc"], false),
 ];
 

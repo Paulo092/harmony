@@ -47,6 +47,9 @@ struct Args {
     /// Do not watch other people's transmissions.
     #[arg(long)]
     no_watch: bool,
+    /// Download every file sent in the chat into this folder.
+    #[arg(long, value_name = "DIR")]
+    save_files: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -78,7 +81,12 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("session gone"))?;
     }
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
-    cli::print_events(events, controls.clone(), !args.no_watch);
+    cli::print_events(
+        events,
+        controls.clone(),
+        !args.no_watch,
+        args.save_files.clone(),
+    );
     chat_from_stdin(controls);
 
     let session = RoomSession {

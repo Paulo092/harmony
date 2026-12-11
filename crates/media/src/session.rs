@@ -15,20 +15,24 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use gst::glib;
 use gst::prelude::*;
 use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError, SignalingSender};
 use harmony_protocol::{
-    ChatMessage, ClientMessage, ErrorCode, PeerId, PeerInfo, Role, RoomId, RoomIdError,
-    ServerMessage, invite_from_link, signaling_url_from_invite,
+    ChatError, ChatMessage, ClientMessage, ErrorCode, MAX_FILE_BYTES, PeerId, PeerInfo, Role,
+    RoomId, RoomIdError, ServerMessage, check_file_size, image_info, invite_from_link,
+    signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until};
 
-use crate::chat::ChatIncoming;
+use crate::chat::{ChatIncoming, Outbox};
+use crate::clip::is_video;
 use crate::ice::WebrtcIce;
 use crate::mesh::Mesh;
 use crate::receiver::{DEFAULT_LATENCY_MS, Receiver, ReceiverConfig};
@@ -105,6 +109,18 @@ pub enum SessionControl {
     },
     /// Sends a chat message to everyone in the room.
     SendChat(String),
+    /// Offers a file to everyone in the room (up to
+    /// [`harmony_protocol::MAX_FILE_BYTES`]); whoever wants it asks for it.
+    SendFile {
+        name: String,
+        data: glib::Bytes,
+    },
+    /// Downloads a file `from` announced ([`ChatEvent::FileOffered`]).
+    RequestFile {
+        from: PeerId,
+        id: u32,
+        size: u64,
+    },
     /// Starts sharing our screen (replacing what we shared before).
     StartSharing(Box<Sharing>),
     StopSharing,
@@ -224,7 +240,7 @@ pub enum RoomEnd {
 
 // ---------------------------------------------------------------- chat ----
 
-/// The room's text chat, as seen by this participant.
+/// The room's chat, as seen by this participant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
     /// Our own message, as sent (cleaned up); `delivered` counts who got it
@@ -242,34 +258,136 @@ pub enum ChatEvent {
         from: PeerId,
         text: String,
     },
+    /// We offered a file: `id` is ours; `image` if it is a picture small
+    /// enough to show, `video` if it is a video; `data` is the file itself,
+    /// to show it here too.
+    FileSent {
+        id: u32,
+        name: String,
+        size: u64,
+        image: bool,
+        video: bool,
+        data: glib::Bytes,
+        delivered: usize,
+    },
+    /// Someone offered a file (not downloaded yet: see
+    /// [`SessionControl::RequestFile`]). `image` and `video` are only their
+    /// hints: check the bytes before showing them.
+    FileOffered {
+        from: PeerId,
+        id: u32,
+        name: String,
+        size: u64,
+        image: bool,
+        video: bool,
+    },
+    /// Part of a file we asked for arrived.
+    FileProgress {
+        from: PeerId,
+        id: u32,
+        received: u64,
+    },
+    FileReceived {
+        from: PeerId,
+        id: u32,
+        data: glib::Bytes,
+    },
+    /// The file we asked for will not come (the sender left, or no longer
+    /// has it).
+    FileFailed {
+        from: PeerId,
+        id: u32,
+    },
 }
 
-/// Command-line chat: every line typed on stdin is sent as a message.
-/// Reads on a plain thread (stdin blocks); ends with stdin.
+/// A file size for people (pt-BR): "830 bytes", "12 KB", "1,5 MB".
+pub fn file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    let text = if bytes < 1024 {
+        return format!("{bytes} bytes");
+    } else if b < KB * KB {
+        format!("{:.0} KB", b / KB)
+    } else if b < 10.0 * KB * KB {
+        format!("{:.1} MB", b / (KB * KB))
+    } else {
+        format!("{:.0} MB", b / (KB * KB))
+    };
+    text.replace('.', ",")
+}
+
+/// Command-line chat: every line typed on stdin is sent as a message;
+/// `/arquivo <path>` sends a file. Reads on a plain thread (stdin blocks);
+/// ends with stdin.
 pub fn chat_from_stdin(controls: UnboundedSender<SessionControl>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
             let Ok(line) = line else { break };
-            if !line.trim().is_empty() && controls.send(SessionControl::SendChat(line)).is_err() {
+            let control = match line.strip_prefix("/arquivo ") {
+                Some(path) => match read_file(path.trim()) {
+                    Ok(control) => control,
+                    Err(err) => {
+                        eprintln!("(arquivo não enviado: {err})");
+                        continue;
+                    }
+                },
+                None if line.trim().is_empty() => continue,
+                None => SessionControl::SendChat(line),
+            };
+            if controls.send(control).is_err() {
                 break;
             }
         }
     });
 }
 
-/// Command-line rendering of a chat event (pt-BR).
-pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> String {
-    match event {
+fn read_file(path: &str) -> std::io::Result<SessionControl> {
+    let path = std::path::Path::new(path);
+    if std::fs::metadata(path)?.len() > MAX_FILE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "passa de {}",
+            file_size(MAX_FILE_BYTES)
+        )));
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Ok(SessionControl::SendFile {
+        name,
+        data: glib::Bytes::from_owned(std::fs::read(path)?),
+    })
+}
+
+/// Command-line rendering of a chat event (pt-BR); `None` for progress.
+pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<String> {
+    let name = |from: &PeerId| names.get(from).map_or("alguém", String::as_str).to_owned();
+    Some(match event {
         ChatEvent::Sent { text, delivered: 0 } => {
             format!("[você] {text}  (ninguém conectado recebeu)")
         }
         ChatEvent::Sent { text, .. } => format!("[você] {text}"),
         ChatEvent::Rejected { reason } => format!("(mensagem não enviada: {reason})"),
-        ChatEvent::Received { from, text } => {
-            let name = names.get(from).map_or("alguém", String::as_str);
-            format!("[{name}] {text}")
+        ChatEvent::Received { from, text } => format!("[{}] {text}", name(from)),
+        ChatEvent::FileSent { name, size, .. } => {
+            format!("[você] arquivo: {name} ({})", file_size(*size))
         }
-    }
+        ChatEvent::FileOffered {
+            from,
+            name: file,
+            size,
+            ..
+        } => format!("[{}] arquivo: {file} ({})", name(from), file_size(*size)),
+        ChatEvent::FileProgress { .. } => return None,
+        ChatEvent::FileReceived { from, id, data } => format!(
+            "(arquivo #{id} de {} recebido: {})",
+            name(from),
+            file_size(data.len() as u64)
+        ),
+        ChatEvent::FileFailed { from, id } => {
+            format!("(arquivo #{id} de {} não veio)", name(from))
+        }
+    })
 }
 
 /// Sends what the user typed; reports it as a [`ChatEvent`].
@@ -277,27 +395,61 @@ fn send_chat(text: &str, send: impl FnOnce(&ChatMessage) -> usize) -> ChatEvent 
     match ChatMessage::text(text) {
         Ok(message) => {
             let delivered = send(&message);
-            let ChatMessage::Text { text } = message;
-            ChatEvent::Sent { text, delivered }
+            match message {
+                ChatMessage::Text { text } => ChatEvent::Sent { text, delivered },
+                _ => unreachable!("ChatMessage::text makes a text"),
+            }
         }
-        Err(err) => ChatEvent::Rejected {
-            reason: match err {
-                harmony_protocol::ChatError::TooLong => format!(
-                    "A mensagem passa de {} caracteres.",
-                    harmony_protocol::MAX_TEXT_CHARS
-                ),
-                _ => "A mensagem está vazia.".into(),
-            },
-        },
+        Err(err) => rejected(&err),
     }
 }
 
-fn received(incoming: ChatIncoming) -> ChatEvent {
-    let ChatMessage::Text { text } = incoming.message;
-    ChatEvent::Received {
-        from: incoming.from,
-        text,
+/// Offers a file; reports it as a [`ChatEvent`].
+fn send_file(
+    name: &str,
+    data: glib::Bytes,
+    outbox: &Outbox,
+    send: impl FnOnce(&ChatMessage) -> usize,
+) -> ChatEvent {
+    let size = data.len() as u64;
+    if let Err(err) = check_file_size(size) {
+        return rejected(&err);
     }
+    let image = image_info(&data).is_some_and(|info| info.fits());
+    let video = !image && is_video(&data);
+    let id = outbox.add(data.clone());
+    match ChatMessage::file(id, name, size, image, video) {
+        Ok(message) => {
+            let delivered = send(&message);
+            let name = match message {
+                ChatMessage::File { name, .. } => name,
+                _ => unreachable!("ChatMessage::file makes a file"),
+            };
+            ChatEvent::FileSent {
+                id,
+                name,
+                size,
+                image,
+                video,
+                data,
+                delivered,
+            }
+        }
+        Err(err) => rejected(&err),
+    }
+}
+
+fn rejected(err: &ChatError) -> ChatEvent {
+    let reason = match err {
+        ChatError::TooLong => format!(
+            "A mensagem passa de {} caracteres.",
+            harmony_protocol::MAX_TEXT_CHARS
+        ),
+        ChatError::EmptyFile => "O arquivo está vazio.".into(),
+        ChatError::FileTooLarge => format!("O arquivo passa de {}.", file_size(MAX_FILE_BYTES)),
+        _ => "A mensagem está vazia.".into(),
+    };
+    ChatEvent::Rejected { reason }
 }
 
 // --------------------------------------------------------------- voice ----
@@ -535,6 +687,8 @@ struct Room {
     known: HashSet<PeerId>,
     own: Option<Own>,
     wishes: HashMap<PeerId, Wish>,
+    /// Files we sent, for whoever asks for them.
+    outbox: Arc<Outbox>,
 }
 
 /// One stay in the room, between joining and leaving (or dropping out).
@@ -566,6 +720,7 @@ impl Room {
             known: HashSet::new(),
             own: None,
             wishes: HashMap::new(),
+            outbox: Arc::default(),
         }
     }
 
@@ -674,6 +829,7 @@ impl Room {
             &ice,
             signaling.clone(),
             peer_tx.clone(),
+            self.outbox.clone(),
             chat_tx,
         )?;
         // Choices made before (or during an earlier stay) carry over.
@@ -717,7 +873,7 @@ impl Room {
             let give_up_at = interrupted_at.map(|at| at + INTERRUPTION_LIMIT);
             tokio::select! {
                 Some(control) = controls.recv() => self.control(&mut stay, control),
-                Some(incoming) = chat.recv() => self.emit(RoomEvent::Chat(received(incoming))),
+                Some(incoming) = chat.recv() => self.chat(&stay, incoming),
                 msg = incoming.recv(), if signaling_up => match msg {
                     None => {
                         let keep_going = match stay.role {
@@ -829,6 +985,45 @@ impl Room {
         }
     }
 
+    fn chat(&self, stay: &Stay, incoming: ChatIncoming) {
+        let event = match incoming {
+            ChatIncoming::Message {
+                from,
+                message: ChatMessage::Text { text },
+            } => ChatEvent::Received { from, text },
+            ChatIncoming::Message {
+                from,
+                message:
+                    ChatMessage::File {
+                        id,
+                        name,
+                        size,
+                        image,
+                        video,
+                    },
+            } => ChatEvent::FileOffered {
+                from,
+                id,
+                name,
+                size,
+                image,
+                video,
+            },
+            // Requests and replies about files are answered by the chat.
+            ChatIncoming::Message { .. } => return,
+            ChatIncoming::Requested { from, id } => {
+                stay.mesh.upload_file(from, id);
+                return;
+            }
+            ChatIncoming::Progress { from, id, received } => {
+                ChatEvent::FileProgress { from, id, received }
+            }
+            ChatIncoming::Complete { from, id, data } => ChatEvent::FileReceived { from, id, data },
+            ChatIncoming::Failed { from, id } => ChatEvent::FileFailed { from, id },
+        };
+        self.emit(RoomEvent::Chat(event));
+    }
+
     fn control(&mut self, stay: &mut Stay, control: SessionControl) {
         match control {
             SessionControl::SetMuted(muted) => {
@@ -843,6 +1038,15 @@ impl Room {
             SessionControl::SendChat(text) => {
                 let event = send_chat(&text, |m| stay.mesh.send_chat(m));
                 self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::SendFile { name, data } => {
+                let event = send_file(&name, data, &self.outbox, |m| stay.mesh.send_chat(m));
+                self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::RequestFile { from, id, size } => {
+                if !stay.mesh.request_file(from, id, size) {
+                    self.emit(RoomEvent::Chat(ChatEvent::FileFailed { from, id }));
+                }
             }
             SessionControl::StartSharing(sharing) => self.start_sharing(stay, *sharing),
             SessionControl::StopSharing => {
@@ -1311,7 +1515,7 @@ mod tests {
         assert!(matches!(event, ChatEvent::Rejected { reason } if reason.contains("2000")));
 
         let names = HashMap::from([(PeerId(7), "Ana".to_owned())]);
-        let line = |event| chat_line(&event, &names);
+        let line = |event| chat_line(&event, &names).unwrap_or_default();
         assert_eq!(
             line(ChatEvent::Received {
                 from: PeerId(7),
@@ -1333,6 +1537,76 @@ mod tests {
             })
             .contains("ninguém")
         );
+    }
+
+    #[test]
+    fn files_are_offered_and_kept() {
+        let outbox = Outbox::default();
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10\x08\x06\0\0\0";
+        let mut sent = Vec::new();
+        let event = send_file(
+            "../fotos/praia.png",
+            glib::Bytes::from_static(png),
+            &outbox,
+            |m| {
+                sent.push(m.clone());
+                1
+            },
+        );
+        let ChatEvent::FileSent {
+            id,
+            name,
+            size,
+            image,
+            delivered,
+            ..
+        } = event
+        else {
+            panic!("not sent: {event:?}");
+        };
+        assert_eq!(
+            (name.as_str(), size, image, delivered),
+            ("praia.png", 29, true, 1)
+        );
+        assert_eq!(
+            sent,
+            [ChatMessage::File {
+                id,
+                name: "praia.png".into(),
+                size: 29,
+                image: true,
+                video: false
+            }]
+        );
+
+        let text = send_file("a.txt", glib::Bytes::from_static(b"oi"), &outbox, |_| 0);
+        assert!(matches!(
+            text,
+            ChatEvent::FileSent {
+                image: false,
+                video: false,
+                ..
+            }
+        ));
+        let mp4 = send_file(
+            "jogada.mp4",
+            glib::Bytes::from_static(b"\0\0\0\x20ftypisom\0\0\x02\0"),
+            &outbox,
+            |_| 1,
+        );
+        assert!(matches!(mp4, ChatEvent::FileSent { video: true, .. }));
+        let empty = send_file("a", glib::Bytes::from_static(b""), &outbox, |_| {
+            unreachable!("empty")
+        });
+        assert!(matches!(empty, ChatEvent::Rejected { reason } if reason.contains("vazio")));
+    }
+
+    #[test]
+    fn file_sizes_for_people() {
+        assert_eq!(file_size(830), "830 bytes");
+        assert_eq!(file_size(12 * 1024), "12 KB");
+        assert_eq!(file_size(1536 * 1024), "1,5 MB");
+        assert_eq!(file_size(MAX_FILE_BYTES), "25 MB");
     }
 
     fn person(id: u64, name: &str, role: Role) -> PeerInfo {

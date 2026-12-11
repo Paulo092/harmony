@@ -6,6 +6,7 @@
 
 mod appimage;
 mod chat_panel;
+mod clip_view;
 mod relay;
 mod room;
 mod room_page;

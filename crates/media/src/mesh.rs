@@ -1,5 +1,6 @@
 //! The room's mesh: one connection with every other participant, carrying
-//! voice (see [`crate::voice`]) and the text chat (see [`crate::chat`]).
+//! voice (see [`crate::voice`]) and the chat, files included (see
+//! [`crate::chat`]).
 //! Transmissions use connections of their own ([`crate::sender`],
 //! [`crate::receiver`]), so watching never renegotiates these.
 //!
@@ -8,7 +9,8 @@
 //!
 //! ```text
 //! microphone (crate::voice) → tee ─→ per peer: queue → rtpopuspay ─┐
-//! per peer bin: webrtcbin (voice sendrecv + data channel "chat") ←─┘
+//! per peer bin: webrtcbin (voice sendrecv + data channels "chat", ←─┘
+//!               │          "files")
 //!               └→ incoming voice → crate::voice mixer → own output node
 //! ```
 
@@ -23,7 +25,7 @@ use harmony_protocol::client::SignalingSender;
 use harmony_protocol::{ChatMessage, PeerId, ServerMessage};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chat::{Chat, ChatIncoming};
+use crate::chat::{Chat, ChatIncoming, Outbox};
 use crate::ice::WebrtcIce;
 use crate::peer::Route;
 use crate::util::{discard, make_with, remove_bin};
@@ -54,6 +56,7 @@ impl Mesh {
         ice: &WebrtcIce,
         signaling: SignalingSender,
         events: PeerEvents,
+        outbox: Arc<Outbox>,
         chat: UnboundedSender<ChatIncoming>,
     ) -> Result<Self, MediaError> {
         let pipeline = gst::Pipeline::with_name("harmony-room");
@@ -64,7 +67,7 @@ impl Mesh {
             signaling,
             events,
             voice,
-            chat: Chat::new(chat),
+            chat: Chat::new(outbox, chat),
             members: HashMap::new(),
         })
     }
@@ -107,6 +110,16 @@ impl Mesh {
     /// Sends a chat message to everyone connected; returns how many got it.
     pub fn send_chat(&self, message: &ChatMessage) -> usize {
         self.chat.send(message)
+    }
+
+    /// Asks `peer` for a file they announced; `false` if it cannot be now.
+    pub fn request_file(&self, peer: PeerId, id: u32, size: u64) -> bool {
+        self.chat.request(peer, id, size)
+    }
+
+    /// Sends our file `id` to `peer`, who asked for it (a tokio task).
+    pub fn upload_file(&self, peer: PeerId, id: u32) {
+        self.chat.upload(peer, id);
     }
 
     /// Sets up connections as people come and go, and applies the mesh's

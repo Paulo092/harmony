@@ -2,11 +2,14 @@
 //! (pt-BR) and watching everyone who shares.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::ValueEnum;
 use harmony_media::encoder::H264Encoder;
-use harmony_media::session::{RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState, chat_line};
+use harmony_media::session::{
+    ChatEvent, RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState, chat_line,
+};
 use harmony_media::voice::Microphone;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -45,14 +48,17 @@ pub fn encoder(name: Option<&str>) -> anyhow::Result<H264Encoder> {
 }
 
 /// Prints what happens in the room; with `watch`, asks for every
-/// transmission as soon as it starts (video in a window of its own).
+/// transmission as soon as it starts (video in a window of its own); with
+/// `save_files`, downloads every file sent in the chat into that folder.
 pub fn print_events(
     mut events: UnboundedReceiver<RoomEvent>,
     controls: UnboundedSender<SessionControl>,
     watch: bool,
+    save_files: Option<PathBuf>,
 ) {
     tokio::spawn(async move {
         let mut names: HashMap<PeerId, String> = HashMap::new();
+        let mut files: HashMap<(PeerId, u32), String> = HashMap::new();
         let name_of = |names: &HashMap<PeerId, String>, peer: PeerId| {
             names
                 .get(&peer)
@@ -71,7 +77,10 @@ pub fn print_events(
                         println!("Convite: {invite}");
                         println!("Pelo terminal: harmony-recv {invite}");
                     }
-                    println!("(Para conversar no chat, digite e tecle Enter.)\n");
+                    println!(
+                        "(Para conversar no chat, digite e tecle Enter; \
+                         /arquivo <caminho> envia um arquivo.)\n"
+                    );
                 }
                 RoomEvent::PeerJoined { peer, name, .. } => {
                     println!("{name} está na sala.");
@@ -133,7 +142,36 @@ pub fn print_events(
                 }
                 RoomEvent::PeerInterrupted { .. } => {}
                 RoomEvent::Voice(event) => tracing::info!(?event, "voice"),
-                RoomEvent::Chat(event) => println!("{}", chat_line(&event, &names)),
+                RoomEvent::Chat(event) => {
+                    if let Some(line) = chat_line(&event, &names) {
+                        println!("{line}");
+                    }
+                    let Some(dir) = &save_files else { continue };
+                    match event {
+                        ChatEvent::FileOffered {
+                            from,
+                            id,
+                            name,
+                            size,
+                            ..
+                        } => {
+                            files.insert((from, id), name);
+                            let _ = controls.send(SessionControl::RequestFile { from, id, size });
+                        }
+                        ChatEvent::FileReceived { from, id, data } => {
+                            let name = files.remove(&(from, id)).unwrap_or_default();
+                            let mut path = dir.join(&name);
+                            if path.exists() {
+                                path = dir.join(format!("{from}-{id}-{name}"));
+                            }
+                            match std::fs::write(&path, &*data) {
+                                Ok(()) => println!("(salvo em {})", path.display()),
+                                Err(err) => println!("(não deu para salvar {name}: {err})"),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     });

@@ -44,6 +44,7 @@ GST_PLUGINS=(
   x264                                           # -ugly
   libav                                          # avdec_h264 (software decoding)
   nice pipewire
+  playback typefindfunctions isomp4 matroska audioparsers pulseaudio  # videos in the chat
 )
 # Wanted, but Harmony runs without them (fallbacks or features turned off).
 GST_PLUGINS_OPTIONAL=(ximagesrc webrtcdsp va nvcodec)

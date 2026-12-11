@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod check;
+pub mod clip;
 pub mod encoder;
 pub mod ice;
 pub mod mesh;

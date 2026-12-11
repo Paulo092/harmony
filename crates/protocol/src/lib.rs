@@ -5,16 +5,21 @@
 //! (`offer`, `answer`, `candidate`) carry `to` when sent by a client and are
 //! delivered with `from` instead.
 //!
-//! The room's text chat ([`ChatMessage`]) does not go through the server; it
-//! travels peer to peer over a WebRTC data channel.
+//! The room's chat ([`ChatMessage`], files included) does not go through the
+//! server; it travels peer to peer over WebRTC data channels.
 
 mod chat;
 #[cfg(feature = "client")]
 pub mod client;
+mod image;
 mod messages;
 mod room_id;
 
-pub use chat::{CHAT_CHANNEL, ChatError, ChatMessage, MAX_TEXT_CHARS};
+pub use chat::{
+    CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
+    MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, check_file_size, clean_file_name,
+};
+pub use image::{ImageFormat, ImageInfo, image_info};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     ServerMessage, Stream,

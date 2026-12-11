@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
         })))
         .map_err(|_| anyhow::anyhow!("session gone"))?;
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
-    cli::print_events(events, controls.clone(), !args.no_watch);
+    cli::print_events(events, controls.clone(), !args.no_watch, None);
     chat_from_stdin(controls);
 
     let session = RoomSession {

@@ -193,3 +193,30 @@ button.harmony-collapse {
 }
 .harmony-compose entry { background: none; box-shadow: none; outline: none; min-height: 36px; }
 .harmony-compose:focus-within { box-shadow: inset 0 0 0 1px #ff7a1a; }
+.harmony-chat.harmony-drop { box-shadow: inset 0 0 0 2px #ff7a1a; }
+.harmony-file {
+  background-color: #24252b;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 2px;
+}
+.harmony-file progressbar trough, .harmony-file progressbar progress { min-height: 4px; }
+button.harmony-picture {
+  padding: 0;
+  margin-top: 2px;
+  border-radius: 8px;
+  background: none;
+  box-shadow: none;
+}
+button.harmony-picture:hover { filter: brightness(1.08); }
+.harmony-clip { border-radius: 8px; margin-top: 2px; background-color: #000000; }
+button.harmony-play {
+  min-width: 56px;
+  min-height: 56px;
+  padding: 0;
+  border-radius: 9999px;
+  background-color: rgba(255, 122, 26, 0.92);
+  color: #17181c;
+}
+button.harmony-play:hover { background-color: #ff8a33; }
+.harmony-poster-info { padding: 6px 10px; }

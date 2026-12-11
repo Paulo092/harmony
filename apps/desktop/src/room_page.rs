@@ -702,12 +702,21 @@ impl Room {
             }
             RoomEvent::Voice(event) => self.voice.update(&event),
             RoomEvent::Chat(event) => {
-                if let ChatEvent::Received { from, text } = &event {
+                let shown = match &event {
+                    ChatEvent::Received { from, text } => {
+                        let start: String = text.chars().take(80).collect();
+                        Some(format!("{}: {start}", self.name(*from)))
+                    }
+                    ChatEvent::FileOffered { from, name, .. } => {
+                        Some(format!("{} enviou {name}", self.name(*from)))
+                    }
+                    _ => None,
+                };
+                if let Some(text) = shown {
                     sounds::play(Sound::Message);
                     // Full screen hides the chat.
                     if self.immersive.get() {
-                        let start: String = text.chars().take(80).collect();
-                        self.ui.toast(&format!("{}: {start}", self.name(*from)));
+                        self.ui.toast(&text);
                     }
                 }
                 self.chat.update(&event);
