@@ -30,6 +30,8 @@ getrandom = { version = "0.3", features = ["std"] }
 gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 hmac = "0.12"
+# prctl(PR_SET_PDEATHSIG) for the app's helper processes.
+libc = "0.2"
 # libpipewire 0.3 API; Ubuntu 24.04 ships PipeWire 1.0. Needs clang (bindgen) to build.
 pipewire = "0.10"
 # TLS for wss:// in the signaling client; exactly one crypto provider (ring).

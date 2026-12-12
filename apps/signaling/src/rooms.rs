@@ -1,15 +1,51 @@
 //! Room bookkeeping, independent of the WebSocket transport.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use harmony_protocol::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, PeerId, PeerInfo, Role, RoomId, ServerMessage,
     valid_name,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Messages one connection may have waiting to be written. A connection
+/// that does not read (or sends itself large offers without reading) has its
+/// queue fill up, and is closed rather than let the server's memory grow.
+pub const QUEUE_MESSAGES: usize = 256;
 
 /// Queue of messages to be written to one connection.
-pub type Outbox = mpsc::UnboundedSender<ServerMessage>;
+#[derive(Clone)]
+pub struct Outbox {
+    tx: mpsc::Sender<ServerMessage>,
+    full: Arc<Notify>,
+}
+
+impl Outbox {
+    /// The queue, its reader, and what wakes when the queue is full (the
+    /// connection is to be closed).
+    pub fn new() -> (Self, mpsc::Receiver<ServerMessage>, Arc<Notify>) {
+        let (tx, rx) = mpsc::channel(QUEUE_MESSAGES);
+        let full = Arc::new(Notify::new());
+        (
+            Self {
+                tx,
+                full: full.clone(),
+            },
+            rx,
+            full,
+        )
+    }
+
+    pub fn push(&self, msg: ServerMessage) {
+        match self.tx.try_send(msg) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.full.notify_one(),
+            // The peer is disconnecting; its leave() follows.
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Rooms {
@@ -30,15 +66,14 @@ struct Peer {
 impl Room {
     fn send(&self, to: PeerId, msg: ServerMessage) -> Result<(), ErrorCode> {
         let peer = self.peers.get(&to).ok_or(ErrorCode::UnknownPeer)?;
-        // A closed outbox means the peer is disconnecting; its leave() follows.
-        let _ = peer.outbox.send(msg);
+        peer.outbox.push(msg);
         Ok(())
     }
 
     fn broadcast(&self, except: PeerId, msg: &ServerMessage) {
         for (id, peer) in &self.peers {
             if *id != except {
-                let _ = peer.outbox.send(msg.clone());
+                peer.outbox.push(msg.clone());
             }
         }
     }
@@ -88,7 +123,7 @@ impl Rooms {
                 role: p.role,
             })
             .collect();
-        let _ = outbox.send(ServerMessage::Joined {
+        outbox.push(ServerMessage::Joined {
             peer_id,
             ice_servers,
             peers,
@@ -188,7 +223,9 @@ impl Rooms {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::mpsc::UnboundedReceiver;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc::Receiver;
 
     use super::*;
     use harmony_protocol::MAX_NAME_CHARS;
@@ -201,12 +238,12 @@ mod tests {
         rooms: &mut Rooms,
         role: Role,
         name: &str,
-    ) -> (Result<PeerId, ErrorCode>, UnboundedReceiver<ServerMessage>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (rooms.join(room(), role, name, Vec::new(), tx), rx)
+    ) -> (Result<PeerId, ErrorCode>, Receiver<ServerMessage>) {
+        let (outbox, rx, _) = Outbox::new();
+        (rooms.join(room(), role, name, Vec::new(), outbox), rx)
     }
 
-    fn drain(rx: &mut UnboundedReceiver<ServerMessage>) -> Vec<ServerMessage> {
+    fn drain(rx: &mut Receiver<ServerMessage>) -> Vec<ServerMessage> {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
@@ -413,5 +450,32 @@ mod tests {
             join(&mut rooms, Role::Guest, "Bia").0,
             Err(ErrorCode::RoomNotFound)
         );
+    }
+
+    async fn kicked(full: &Notify) -> bool {
+        tokio::time::timeout(Duration::ZERO, full.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_does_not_read_is_dropped() {
+        let offer = |to| ClientMessage::Offer {
+            to,
+            sdp: "v=0".into(),
+            stream: None,
+        };
+        let mut rooms = Rooms::default();
+        let (outbox, _rx, full) = Outbox::new();
+        let host = rooms
+            .join(room(), Role::Host, "Host", Vec::new(), outbox)
+            .unwrap();
+        // `joined` took one place; offers to itself fill the rest.
+        for _ in 1..QUEUE_MESSAGES {
+            rooms.relay(&room(), host, offer(host)).unwrap();
+        }
+        assert!(!kicked(&full).await, "full queue, nothing lost yet");
+        rooms.relay(&room(), host, offer(host)).unwrap();
+        assert!(kicked(&full).await, "one more: the connection must close");
     }
 }

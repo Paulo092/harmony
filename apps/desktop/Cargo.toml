@@ -20,6 +20,7 @@ adw.workspace = true
 anyhow.workspace = true
 gst-plugin-gtk4.workspace = true
 gtk.workspace = true
+libc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

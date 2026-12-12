@@ -9,15 +9,21 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use axum::Router;
 use axum::routing::get;
+use tokio::sync::Semaphore;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
 use crate::rooms::Rooms;
 
+/// Open WebSocket connections at most: a room holds 5 people, and each has
+/// one (two while reconnecting); the rest is room for strays.
+const MAX_CONNECTIONS: usize = 32;
+
 #[derive(Clone)]
 pub struct AppState {
     pub rooms: Arc<Mutex<Rooms>>,
     pub config: Arc<Config>,
+    pub connections: Arc<Semaphore>,
 }
 
 #[tokio::main]
@@ -33,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         rooms: Arc::default(),
         config: Arc::new(config),
+        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
     };
 
     let app = Router::new()

@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use harmony_protocol::RoomId;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -45,13 +46,21 @@ impl Relay {
         }
 
         let port = free_port()?;
-        let signaling = Command::new(signaling_binary())
+        // Only we may open a room there: whoever comes through the tunnel
+        // can only join ours. The key never leaves this machine (the invite
+        // is built from `public_url`).
+        let key = RoomId::random().context("no randomness for the host key")?;
+        let mut signaling = Command::new(signaling_binary());
+        signaling
             .env("HARMONY_BIND", format!("127.0.0.1:{port}"))
+            .env("HARMONY_HOST_KEY", key.as_str())
             .stdin(Stdio::null())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        die_with_app(&mut signaling);
+        let signaling = signaling
             .spawn()
             .context("could not start harmony-signaling")?;
-        let server = format!("ws://127.0.0.1:{port}/ws");
+        let server = format!("ws://127.0.0.1:{port}/ws?key={}", key.as_str());
         let local = format!("http://127.0.0.1:{port}");
 
         if env("HARMONY_NO_TUNNEL").is_some() {
@@ -86,14 +95,15 @@ impl Relay {
 /// Starts `cloudflared` and waits for the `https://…trycloudflare.com`
 /// address it prints on stderr.
 async fn start_tunnel(local: &str) -> anyhow::Result<(Child, String)> {
-    let mut child = match Command::new(helper_binary("cloudflared"))
+    let mut command = Command::new(helper_binary("cloudflared"));
+    command
         .args(["tunnel", "--no-autoupdate", "--url", local])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    die_with_app(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             bail!(TunnelMissing)
@@ -145,6 +155,32 @@ fn tunnel_url(line: &str) -> Option<String> {
         .unwrap_or(rest.len());
     let url = &rest[..end];
     url.ends_with(".trycloudflare.com").then(|| url.to_owned())
+}
+
+/// The helper gets SIGTERM when the app dies, even killed or crashed:
+/// `kill_on_drop` only covers an orderly exit, and a tunnel must never stay
+/// open without the app.
+///
+/// The signal comes when the *thread* that started the helper ends. Helpers
+/// start from the tokio runtime's worker threads, which last as long as the
+/// app.
+fn die_with_app(command: &mut Command) {
+    let app = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed: prctl and getppid are, and
+    // building the error allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The app died before prctl: no signal will ever come.
+            if libc::getppid() != app {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// `harmony-signaling` next to this binary (installed packages, `cargo

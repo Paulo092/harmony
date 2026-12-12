@@ -11,6 +11,10 @@ pub struct Config {
     pub bind: SocketAddr,
     pub stun_urls: Vec<String>,
     pub turn: Option<TurnConfig>,
+    /// Set by the app that starts this server for its own room: only a
+    /// connection to `/ws?key=<this>` may open a room (role `host`); anyone
+    /// else can only join one. Unset: anyone may open a room.
+    host_key: Option<String>,
 }
 
 pub struct TurnConfig {
@@ -24,7 +28,7 @@ const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 impl Config {
     /// Reads `HARMONY_BIND`, `HARMONY_STUN_URLS`, `HARMONY_TURN_URLS`,
-    /// `HARMONY_TURN_SECRET` and `HARMONY_TURN_TTL_SECS`.
+    /// `HARMONY_TURN_SECRET`, `HARMONY_TURN_TTL_SECS` and `HARMONY_HOST_KEY`.
     pub fn from_env() -> anyhow::Result<Self> {
         let bind = var("HARMONY_BIND")
             .unwrap_or_else(|| "127.0.0.1:8080".into())
@@ -55,11 +59,25 @@ impl Config {
         if turn.is_none() {
             tracing::info!("TURN disabled: media only flows directly between peers");
         }
+        let host_key = var("HARMONY_HOST_KEY");
+        if host_key.is_some() {
+            tracing::info!("only the holder of the host key may open a room");
+        }
         Ok(Self {
             bind,
             stun_urls,
             turn,
+            host_key,
         })
+    }
+
+    /// Whether a connection that gave `key` may open a room.
+    pub fn may_host(&self, key: Option<&str>) -> bool {
+        match (&self.host_key, key) {
+            (None, _) => true,
+            (Some(expected), Some(key)) => same(expected.as_bytes(), key.as_bytes()),
+            (Some(_), None) => false,
+        }
     }
 
     /// ICE servers for a newly joined peer, with fresh TURN credentials.
@@ -87,6 +105,11 @@ impl Config {
     }
 }
 
+/// Compares in a time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 fn var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
@@ -101,4 +124,35 @@ fn list(name: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(host_key: Option<&str>) -> Config {
+        Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            stun_urls: Vec::new(),
+            turn: None,
+            host_key: host_key.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn only_the_key_opens_rooms() {
+        let open = config(None);
+        assert!(open.may_host(None) && open.may_host(Some("x")));
+        let app = config(Some("0123abcd"));
+        assert!(app.may_host(Some("0123abcd")));
+        for wrong in [
+            None,
+            Some(""),
+            Some("0123abc"),
+            Some("0123abcd0"),
+            Some("0123abce"),
+        ] {
+            assert!(!app.may_host(wrong), "{wrong:?}");
+        }
+    }
 }

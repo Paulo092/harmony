@@ -553,7 +553,9 @@ pub async fn run_room(
     stop: impl Future<Output = ()>,
 ) -> Result<RoomEnd, SessionError> {
     let place = Place::new(&session.entry)?;
-    tracing::info!(server = %place.server, "signaling server");
+    // Without the query: it may carry the host key (apps/desktop/src/relay.rs).
+    let shown = place.server.split('?').next().unwrap_or_default();
+    tracing::info!(server = %shown, "signaling server");
     tokio::pin!(stop);
 
     let (bus_tx, mut bus_rx) = unbounded_channel();
