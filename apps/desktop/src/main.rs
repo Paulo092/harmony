@@ -3,6 +3,7 @@
 //! `harmony [invite link]` opens the window; with a link it fills it in on
 //! the home page (the room opens on "Entrar", never by itself). `harmony --check` lists the
 //! GStreamer elements found (diagnostics, also for the AppImage).
+//! `HARMONY_DEV=1` (or F1 in the window) turns on developer mode ([`dev_mode`]).
 
 mod appimage;
 mod chat_panel;
@@ -17,6 +18,7 @@ mod widgets;
 mod window;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use adw::prelude::*;
 use anyhow::Context;
@@ -28,6 +30,26 @@ const APP_ID: &str = "io.github.harmony.Harmony";
 pub(crate) const APP_ICON: &[u8] = include_bytes!("../data/io.github.harmony.Harmony.svg");
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// Developer mode: shows what only helps to test the app, such as the
+/// room's link on this machine. On from the start with `HARMONY_DEV=1`;
+/// F1 turns it on and off (until the app closes).
+pub(crate) fn dev_mode() -> bool {
+    dev_flag().load(Ordering::Relaxed)
+}
+
+/// Turns developer mode on or off; returns the new state.
+pub(crate) fn toggle_dev_mode() -> bool {
+    !dev_flag().fetch_xor(true, Ordering::Relaxed)
+}
+
+fn dev_flag() -> &'static AtomicBool {
+    static DEV: OnceLock<AtomicBool> = OnceLock::new();
+    DEV.get_or_init(|| {
+        let on = std::env::var_os("HARMONY_DEV").is_some_and(|v| !v.is_empty() && v != "0");
+        AtomicBool::new(on)
+    })
+}
 
 /// Tokio runtime for signaling, the portal and the helper processes; GTK
 /// keeps the main thread. Set in `main` before any window exists.

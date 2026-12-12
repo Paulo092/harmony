@@ -77,6 +77,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
             }
         }
     });
+    dev_mode_key(&ui);
     window.present();
 
     // Opened from an invite: the link is filled in on the home page, and the
@@ -85,6 +86,28 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     if link.is_some() {
         ui.toast("Convite aberto: confira seu nome e o microfone e clique em Entrar");
     }
+}
+
+/// F1 anywhere in the window turns developer mode on or off.
+fn dev_mode_key(ui: &Ui) {
+    let toggle = gtk::CallbackAction::new({
+        let ui = ui.clone();
+        move |_, _| {
+            ui.toast(if crate::toggle_dev_mode() {
+                "Modo desenvolvedor ligado"
+            } else {
+                "Modo desenvolvedor desligado"
+            });
+            glib::Propagation::Stop
+        }
+    });
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.set_scope(gtk::ShortcutScope::Global);
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("F1"),
+        Some(toggle),
+    ));
+    ui.window.add_controller(shortcuts);
 }
 
 impl Ui {

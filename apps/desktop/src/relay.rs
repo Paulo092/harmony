@@ -23,6 +23,11 @@ pub struct Relay {
     pub server: String,
     /// Base of the invite link sent to viewers.
     pub public_url: String,
+    /// The local server's own address, when the invite goes through the
+    /// tunnel: on this machine the room opens without it (tests with a
+    /// second window). `None` when the invite is local already, or the
+    /// server is not ours.
+    pub local_url: Option<String>,
     children: Vec<Child>,
 }
 
@@ -34,6 +39,7 @@ impl Relay {
             return Ok(Self {
                 server,
                 public_url,
+                local_url: None,
                 children: Vec::new(),
             });
         }
@@ -52,6 +58,7 @@ impl Relay {
             return Ok(Self {
                 server,
                 public_url: local,
+                local_url: None,
                 children: vec![signaling],
             });
         }
@@ -60,6 +67,7 @@ impl Relay {
         Ok(Self {
             server,
             public_url,
+            local_url: Some(local),
             children: vec![signaling, tunnel],
         })
     }

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -103,17 +104,35 @@ pub fn invite_from_link(link: &str) -> Option<String> {
     Some(room.invite_url(&format!("{scheme}://{base}")))
 }
 
-/// `localhost`, `127.x.x.x` or `[::1]`, with or without a port.
+/// `localhost`, a loopback IPv4 (`127.x.x.x`) or `[::1]`, with or without a
+/// port, and nothing else: the whole host is read, so that
+/// `127.example.com` or `localhost:80@example.com` (a user name before the
+/// real host) never mean this machine, and never a connection without
+/// encryption.
 fn is_loopback(host: &str) -> bool {
-    let name = if host.starts_with('[') {
-        host.split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_default()
-    } else {
-        host.split(':').next().unwrap_or_default().to_owned()
+    let (name, port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, "")) => (ip, None),
+            Some((ip, after)) => match after.strip_prefix(':') {
+                Some(port) => (ip, Some(port)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match host.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        },
     };
-    name == "localhost" || name == "[::1]" || name.starts_with("127.")
+    let port_ok =
+        port.is_none_or(|p| p.parse::<u16>().is_ok() && p.bytes().all(|b| b.is_ascii_digit()));
+    let name_ok = if host.starts_with('[') {
+        name.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    } else {
+        name.eq_ignore_ascii_case("localhost")
+            || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+    };
+    port_ok && name_ok
 }
 
 impl FromStr for RoomId {
@@ -245,6 +264,46 @@ mod tests {
         assert_eq!(
             id.invite_url("https://tela.example.org/"),
             format!("https://tela.example.org/s/{ID}")
+        );
+    }
+
+    #[test]
+    fn only_this_machine_goes_without_encryption() {
+        for local in [
+            "127.0.0.1",
+            "127.0.0.5:9000",
+            "localhost",
+            "LocalHost:80",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            assert!(is_loopback(local), "{local}");
+        }
+        for remote in [
+            "127.example.com",
+            "127.0.0.1.example.com",
+            "localhost.example.com",
+            "localhost:80@example.com",
+            "127.0.0.1:80@example.com",
+            "[::1]@example.com",
+            "[::1]:80@example.com",
+            "[::1",
+            "localhost:",
+            "localhost:+80",
+            "localhost:99999",
+            "example.com",
+            "[::ffff:8.8.8.8]",
+        ] {
+            assert!(!is_loopback(remote), "{remote}");
+        }
+        assert_eq!(
+            signaling_url_from_invite(&format!("harmony://127.example.com/s/{ID}")).as_deref(),
+            Some("wss://127.example.com/ws")
+        );
+        assert_eq!(
+            signaling_url_from_invite(&format!("harmony://localhost:80@example.com/s/{ID}"))
+                .as_deref(),
+            Some("wss://localhost:80@example.com/ws")
         );
     }
 }

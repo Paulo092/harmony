@@ -23,6 +23,9 @@ pub struct RoomOptions {
 pub enum RoomUpdate {
     /// While the room is being opened (pt-BR).
     Status(&'static str),
+    /// Our room's server answers here too, on this machine only
+    /// ([`Relay::local_url`]).
+    LocalServer(String),
     Event(RoomEvent),
     /// `Err` holds a message for the user (pt-BR).
     Finished(Result<RoomEnd, String>),
@@ -89,6 +92,9 @@ async fn run(
                 server: started.server.clone(),
                 public_url: started.public_url.clone(),
             };
+            if let Some(local) = &started.local_url {
+                let _ = ui.send(RoomUpdate::LocalServer(local.clone()));
+            }
             relay = Some(started);
             entry
         }

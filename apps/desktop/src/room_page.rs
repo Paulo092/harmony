@@ -14,7 +14,7 @@ use gtk::{gdk, glib};
 use harmony_media::gst;
 use harmony_media::session::{ChatEvent, RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState};
 use harmony_media::voice::Microphone;
-use harmony_protocol::PeerId;
+use harmony_protocol::{PeerId, RoomId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::chat_panel::ChatPanel;
@@ -76,6 +76,9 @@ struct Room {
     hint_text: gtk::Label,
     copy_invite: gtk::Button,
     invite: RefCell<Option<String>>,
+    /// Where our own room's server answers on this machine (we opened the
+    /// room, through the tunnel).
+    local_server: RefCell<Option<String>>,
     invite_button: gtk::Button,
     // The stage: the transmission in focus, or a hint, and the thumbnails.
     stage_area: gtk::Box,
@@ -418,6 +421,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         hint_text,
         copy_invite: copy_invite.clone(),
         invite: RefCell::default(),
+        local_server: RefCell::default(),
         invite_button: invite_button.clone(),
         stage_area,
         stage,
@@ -537,6 +541,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
             while let Some(update) = rx.recv().await {
                 match update {
                     RoomUpdate::Status(text) => room.show_banner(text),
+                    RoomUpdate::LocalServer(url) => *room.local_server.borrow_mut() = Some(url),
                     RoomUpdate::Event(event) => room.event(event),
                     RoomUpdate::Finished(result) => {
                         room.finished(result);
@@ -576,6 +581,18 @@ impl Room {
             button.clipboard().set_text(invite);
             self.ui.toast("Link copiado");
         }
+    }
+
+    /// The invite through our room's server on this machine, without the
+    /// tunnel: for another window of the app here (tests). Developer mode
+    /// only.
+    fn local_invite(&self) -> Option<String> {
+        if !crate::dev_mode() {
+            return None;
+        }
+        let local = self.local_server.borrow().clone()?;
+        let room = RoomId::from_link(self.invite.borrow().as_deref()?).ok()?;
+        Some(room.invite_url(&local))
     }
 
     fn event(self: &Rc<Self>, event: RoomEvent) {
@@ -1322,6 +1339,32 @@ fn invite_dialog(room: &Rc<Room>) {
          do Harmony instalado.",
         &["harmony-muted", "harmony-small"],
     ));
+    if let Some(local) = room.local_invite() {
+        let link = gtk::Entry::builder()
+            .text(&local)
+            .editable(false)
+            .hexpand(true)
+            .css_classes(["harmony-field"])
+            .build();
+        link.update_property(&[gtk::accessible::Property::Label("Link nesta máquina")]);
+        let copy = text_button("Copiar", false);
+        copy.connect_clicked(on_click(room, move |room, button| {
+            button.clipboard().set_text(&local);
+            room.ui.toast("Link copiado");
+        }));
+        let line = row(8);
+        line.append(&link);
+        line.append(&copy);
+        let title = section("Nesta máquina");
+        title.set_margin_top(12);
+        content.append(&title);
+        content.append(&line);
+        content.append(&paragraph(
+            "Só funciona neste computador, sem passar pela internet: para abrir a sala em \
+             outra janela do Harmony, por exemplo para testar.",
+            &["harmony-muted", "harmony-small"],
+        ));
+    }
     set_margins(&content, 16, 20);
     panel_dialog("Convidar para a sala", &content).present(Some(&room.ui.window));
 }
