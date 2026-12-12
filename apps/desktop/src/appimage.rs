@@ -28,9 +28,9 @@ pub fn integrate() {
 fn install(appimage: &Path, data_home: &Path) -> std::io::Result<()> {
     let applications = data_home.join("applications");
     let desktop_path = applications.join(DESKTOP_ID);
-    let desktop = desktop_entry(&appimage.to_string_lossy());
     let icon_dir = data_home.join("icons/hicolor/scalable/apps");
     let icon_path = icon_dir.join(ICON_NAME);
+    let desktop = desktop_entry(&appimage.to_string_lossy(), &icon_path.to_string_lossy());
 
     let up_to_date = std::fs::read_to_string(&desktop_path).is_ok_and(|d| d == desktop)
         && std::fs::read(&icon_path).is_ok_and(|i| i == ICON);
@@ -56,13 +56,18 @@ fn install(appimage: &Path, data_home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The packaged `.desktop` entry, launching the AppImage instead.
-fn desktop_entry(appimage: &str) -> String {
+/// The packaged `.desktop` entry, launching the AppImage instead, with the
+/// icon by its path: a name goes through the icon theme, and a stale
+/// `icon-theme.cache` in the user's icons (some apps leave one) hides an
+/// icon added after it, so GNOME showed a generic one.
+fn desktop_entry(appimage: &str, icon: &str) -> String {
     DESKTOP_FILE
         .lines()
         .map(|line| {
             if line.starts_with("Exec=") {
                 format!("Exec={} %u", exec_quote(appimage))
+            } else if line.starts_with("Icon=") {
+                format!("Icon={icon}")
             } else {
                 line.to_owned()
             }
@@ -117,10 +122,18 @@ mod tests {
 
     #[test]
     fn desktop_entry_launches_the_appimage() {
-        let entry = desktop_entry("/home/ana/Downloads/Harmony 1.AppImage");
+        let entry = desktop_entry(
+            "/home/ana/Downloads/Harmony 1.AppImage",
+            "/home/ana/.local/share/icons/hicolor/scalable/apps/io.github.harmony.Harmony.svg",
+        );
         assert!(entry.contains("Exec=\"/home/ana/Downloads/Harmony 1.AppImage\" %u\n"));
         assert!(entry.contains("MimeType=x-scheme-handler/harmony;"));
         assert_eq!(entry.matches("Exec=").count(), 1);
+        assert!(entry.contains(
+            "Icon=/home/ana/.local/share/icons/hicolor/scalable/apps/io.github.harmony.Harmony.svg\n"
+        ));
+        assert_eq!(entry.matches("Icon=").count(), 1);
+        assert!(entry.contains("StartupWMClass=io.github.harmony.Harmony\n"));
     }
 
     #[test]

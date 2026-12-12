@@ -60,6 +60,12 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 fn main() -> anyhow::Result<glib::ExitCode> {
+    // The program's name is also the window's X11 class (WM_CLASS), and
+    // GNOME looks for the menu entry by it first: from an AppImage it was
+    // "AppRun.wrapped", and the window got a generic icon. Set before GTK
+    // starts. The name the sound server shows stays "Harmony".
+    glib::set_prgname(Some(APP_ID));
+    glib::set_application_name("Harmony");
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -84,7 +90,13 @@ fn main() -> anyhow::Result<glib::ExitCode> {
         // Several windows may run at once (e.g. host and viewer on one machine).
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    app.connect_startup(|_| widgets::load_style());
+    app.connect_startup(|_| {
+        widgets::load_style();
+        // The window's own icon (on X11, `_NET_WM_ICON`), found in the icon
+        // theme: installed by the packages, inside the AppImage. GNOME shows
+        // it when it cannot tell which menu entry a window belongs to.
+        gtk::Window::set_default_icon_name(APP_ID);
+    });
     app.connect_activate(move |app| window::build(app, link.clone()));
     // The link was read above; GApplication must not parse it as a file.
     Ok(app.run_with_args(&[] as &[&str]))

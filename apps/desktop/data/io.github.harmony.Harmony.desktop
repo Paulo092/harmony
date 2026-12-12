@@ -10,3 +10,4 @@ Terminal=false
 Categories=AudioVideo;Video;
 Keywords=screen;share;stream;tela;transmitir;p2p;
 StartupNotify=true
+StartupWMClass=io.github.harmony.Harmony

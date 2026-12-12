@@ -4,7 +4,7 @@
 # When the repository is published, switch to a git/tarball source for AUR.
 
 pkgname=harmony
-pkgver=0.6.1
+pkgver=0.6.2
 pkgrel=1
 pkgdesc='P2P screen sharing for Linux with system audio'
 arch=('x86_64')
