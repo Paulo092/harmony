@@ -17,6 +17,7 @@ use harmony_protocol::{MAX_NAME_CHARS, display_name};
 use crate::room::RoomOptions;
 use crate::room_page::room_page;
 use crate::share::AudioChoice;
+use crate::sounds::HomeMusic;
 use crate::widgets::{self, label, paragraph, section, text_button};
 
 const HOME: &str = "home";
@@ -310,8 +311,11 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     });
     link_entry.connect_activate(move |_| join_room());
 
+    let music = HomeMusic::new();
+    let header = adw::HeaderBar::builder().show_title(false).build();
+    header.pack_end(&music_button(&music));
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&adw::HeaderBar::builder().show_title(false).build());
+    toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&bin));
     let page = adw::NavigationPage::builder()
         .title("Harmony")
@@ -322,13 +326,48 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     // The list of microphones is only kept up to date while it shows.
     page.connect_showing({
         let mic = mic.clone();
-        move |_| mic.watch()
+        let music = music.clone();
+        move |_| {
+            mic.watch();
+            music.set_showing(true);
+        }
     });
     page.connect_shown(move |_| {
         link_entry.grab_focus();
     });
-    page.connect_hidden(move |_| mic.stop_watching());
+    page.connect_hidden(move |_| {
+        mic.stop_watching();
+        music.set_showing(false);
+    });
     page
+}
+
+/// Turns the home page's music off or on.
+fn music_button(music: &Rc<HomeMusic>) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.add_css_class("flat");
+    let show = |button: &gtk::Button, muted: bool| {
+        button.set_icon_name(if muted {
+            "audio-volume-muted-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        });
+        button.set_tooltip_text(Some(if muted {
+            "Tocar a música"
+        } else {
+            "Desligar a música"
+        }));
+    };
+    show(&button, music.muted());
+    button.connect_clicked({
+        let music = music.clone();
+        move |button| {
+            let muted = !music.muted();
+            music.set_muted(muted);
+            show(button, muted);
+        }
+    });
+    button
 }
 
 /// Half of the home card: what it does, its fields, and the button at the
