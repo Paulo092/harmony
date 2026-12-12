@@ -8,6 +8,7 @@ pub mod clip;
 pub mod encoder;
 pub mod ice;
 pub mod mesh;
+pub mod music;
 mod peer;
 pub mod receiver;
 pub mod sender;

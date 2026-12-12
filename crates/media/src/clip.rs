@@ -57,7 +57,7 @@ impl Clip {
         // No subtitles, no visualisations.
         playbin.set_property_from_str("flags", "video+audio+soft-volume");
         playbin.set_property("video-sink", video_sink);
-        playbin.set_property("audio-sink", &audio_sink()?);
+        playbin.set_property("audio-sink", &audio_sink("harmony-clip", "clip")?);
         let data = Arc::new(data);
         playbin.connect("source-setup", false, move |values| {
             let source = values.get(1)?.get::<gst::Element>().ok()?;
@@ -113,26 +113,29 @@ impl Drop for Clip {
     }
 }
 
-/// Where the clip's sound goes; without `pulsesink`, nowhere (the video
-/// still plays).
-fn audio_sink() -> Result<gst::Element, MediaError> {
+/// Where a clip's (or the music's) sound goes, as `media.name`, marked
+/// `harmony.stream=stream`; without `pulsesink`, nowhere (a video still
+/// plays).
+pub(crate) fn audio_sink(name: &str, stream: &str) -> Result<gst::Element, MediaError> {
     match make("pulsesink") {
         Ok(sink) => {
             sink.set_property_from_str(
                 "stream-properties",
-                "props,media.name=harmony-clip,application.name=Harmony,harmony.stream=clip",
+                &format!(
+                    "props,media.name={name},application.name=Harmony,harmony.stream={stream}"
+                ),
             );
             Ok(sink)
         }
         Err(_) => {
-            tracing::warn!("no pulsesink: videos play without sound");
+            tracing::warn!("no pulsesink: {name} plays without sound");
             make_with("fakesink", &[("sync", "true")])
         }
     }
 }
 
 /// Serves `data` to `playbin`'s `appsrc`, any part it asks for.
-fn feed(source: &gst::Element, data: Arc<glib::Bytes>) {
+pub(crate) fn feed(source: &gst::Element, data: Arc<glib::Bytes>) {
     source.set_property_from_str("stream-type", "random-access");
     source.set_property_from_str("format", "bytes");
     source.set_property("size", i64::try_from(data.len()).unwrap_or(i64::MAX));
