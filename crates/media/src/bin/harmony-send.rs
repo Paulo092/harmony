@@ -122,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         (Some(p), _) => VideoSource::Portal {
             fd: p.fd(),
             node_id: p.node_id(),
+            size: p.size(),
         },
         (None, Source::Test) => VideoSource::Test,
         (None, _) => VideoSource::X11,

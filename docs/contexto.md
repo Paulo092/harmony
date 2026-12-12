@@ -124,6 +124,8 @@ Regras (modelo do endpoint `/link` do venmic):
 3. `pipewiresrc fd=<fd> path=<node_id>`, preferindo DMA-BUF quando houver encoder por hardware.
 4. X11 sem portal: `ximagesrc use-damage=false`.
 5. Escalar para no máximo 1920×1080 e limitar fps antes do encoder.
+6. A captura negocia com o compositor pixels quadrados e pelo menos o tamanho da tela informado pelo portal (`capture_caps` em `crates/media/src/sender.rs`); a redução acontece só no nosso pipeline, nunca no compositor. Decisão de 2026-12-12: sem isso, o `videoscale` repassava o limite de saída para trás e o `pipewiresrc` oferecia "até 1280×720" ao compositor numa tela maior; o GNOME 46 (mutter 46.2) caía (`segfault` na cópia do quadro) e levava a sessão inteira, sempre que a tela precisava ser reduzida. O KDE aceitava. "Pelo menos", não "exatamente": com escala fracionada o quadro pode vir maior que o tamanho do portal.
+7. Parar pelo sistema (botão de parar compartilhamento na barra do GNOME, bandeja do KDE) encerra a transmissão como "Parar de transmitir", sem aviso de erro: o compositor remove o nó da captura e o `pipewiresrc` (chamado `screen` no pipeline, `SCREEN_SOURCE`) para com "stream error: target not found". Erro ou fim vindos dele só vão para o log; erros de outras partes (encoder, áudio) continuam aparecendo.
 
 ## Protocolo de sinalização (JSON, campo `type`)
 Desde a v0.5 (decisão de 2026-12-08): sala de participantes iguais. `host` é só quem abriu a sala (e hospeda a sinalização e o túnel); `guest` é quem entrou pelo link. Os dois conversam, mandam mensagens e transmitem do mesmo jeito.

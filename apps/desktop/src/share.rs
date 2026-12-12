@@ -106,6 +106,7 @@ async fn prepare(
         Some(p) => VideoSource::Portal {
             fd: p.fd(),
             node_id: p.node_id(),
+            size: p.size(),
         },
         None if test_screen => VideoSource::Test,
         None => VideoSource::X11,

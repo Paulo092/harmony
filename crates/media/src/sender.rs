@@ -38,8 +38,13 @@ const AUDIO_PT: u32 = 97;
 
 #[derive(Debug, Clone, Copy)]
 pub enum VideoSource {
-    /// ScreenCast portal stream (`harmony_capture::PortalCapture`).
-    Portal { fd: RawFd, node_id: u32 },
+    /// ScreenCast portal stream (`harmony_capture::PortalCapture`). `size`
+    /// is the stream's size as the portal reports it, if it does.
+    Portal {
+        fd: RawFd,
+        node_id: u32,
+        size: Option<(i32, i32)>,
+    },
     /// X11 without portal (`ximagesrc`).
     X11,
     /// Moving test pattern, for development.
@@ -300,7 +305,7 @@ impl Drop for Sender {
 
 fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared, MediaError> {
     let src = match config.video {
-        VideoSource::Portal { fd, node_id } => make_with(
+        VideoSource::Portal { fd, node_id, .. } => make_with(
             "pipewiresrc",
             &[
                 ("fd", &fd.to_string()),
@@ -323,6 +328,7 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
             make_with("videotestsrc", &[("is-live", "true"), ("pattern", "ball")])?
         }
     };
+    src.set_property("name", SCREEN_SOURCE);
     let caps = capsfilter(&format!(
         "video/x-raw,format=NV12,width=[2,{}],height=[2,{}],pixel-aspect-ratio=1/1,framerate={}/1",
         config.max_width, config.max_height, config.fps
@@ -331,12 +337,8 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
     let encoder = config.encoder.make(config.bitrate_kbps, config.fps)?;
     let tee = make_with("tee", &[("allow-not-linked", "true")])?;
     let mut chain = vec![src];
-    if matches!(config.video, VideoSource::Portal { .. }) {
-        // The compositor does not report a pixel aspect ratio. When the
-        // picture has to be scaled, videoscale accepts any and pipewiresrc
-        // picks the smallest, 1/2147483647: "Error calculating the output
-        // scaled size - integer overflow". Screens have square pixels.
-        chain.push(capsfilter("video/x-raw,pixel-aspect-ratio=1/1")?);
+    if let VideoSource::Portal { size, .. } = config.video {
+        chain.push(capsfilter(&capture_caps(size))?);
     }
     chain.extend([
         make("videorate")?,
@@ -450,6 +452,39 @@ fn closed_valve() -> Result<gst::Element, MediaError> {
 /// Per watcher, after the shared encoder: keeps a slow connection from
 /// stalling the others. Measured in time because it holds RTP packets (a key
 /// frame alone is dozens of them).
+/// Name of the element that captures the screen in the sharing pipeline:
+/// an error or end from it means the capture is over, usually because the
+/// person stopped it from the system (GNOME's "stop sharing" in the top
+/// bar removes the portal's stream: "stream error: target not found").
+pub const SCREEN_SOURCE: &str = "screen";
+
+/// What the screen capture may negotiate with the compositor.
+///
+/// Square pixels: the compositor does not report a pixel aspect ratio, and
+/// when the picture has to be scaled videoscale accepts any, so pipewiresrc
+/// picked the smallest, 1/2147483647 ("Error calculating the output scaled
+/// size - integer overflow").
+///
+/// At least the screen's own size: videoscale passes the output's size
+/// limit upstream as the first preference, so pipewiresrc offered the
+/// compositor "at most 1280×720" for a bigger screen. GNOME 46 (mutter
+/// 46.2) then crashed copying the whole screen into a buffer of that size,
+/// taking the session with it. Scaling happens here, never in the
+/// compositor. "At least", not "exactly": with fractional scaling the
+/// stream may be bigger than the size the portal reports.
+fn capture_caps(size: Option<(i32, i32)>) -> String {
+    let mut caps = String::from("video/x-raw,pixel-aspect-ratio=1/1");
+    if let Some((width, height)) = size.filter(|&(w, h)| w > 0 && h > 0) {
+        caps.push_str(&format!(
+            ",width=[{width},{MAX_SIDE}],height=[{height},{MAX_SIDE}]"
+        ));
+    }
+    caps
+}
+
+/// Largest screen side we accept from the compositor.
+const MAX_SIDE: i32 = 16384;
+
 fn rtp_queue() -> Result<gst::Element, MediaError> {
     make_with(
         "queue",
@@ -511,4 +546,22 @@ fn add_branch(
         .build();
     bin.add_pad(&ghost)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_never_asks_for_less_than_the_screen() {
+        assert_eq!(capture_caps(None), "video/x-raw,pixel-aspect-ratio=1/1");
+        assert_eq!(
+            capture_caps(Some((0, 0))),
+            "video/x-raw,pixel-aspect-ratio=1/1"
+        );
+        assert_eq!(
+            capture_caps(Some((2560, 1440))),
+            "video/x-raw,pixel-aspect-ratio=1/1,width=[2560,16384],height=[1440,16384]"
+        );
+    }
 }

@@ -1407,15 +1407,28 @@ impl Room {
                 BusOutcome::Eos => Some(Err(SessionError::Pipeline(
                     "the voice pipeline ended".into(),
                 ))),
-                BusOutcome::Error(err) => Some(Err(SessionError::Pipeline(err))),
+                BusOutcome::Error(err) | BusOutcome::CaptureOver(err) => {
+                    Some(Err(SessionError::Pipeline(err)))
+                }
             },
             Origin::Sharing if self.own.as_ref().is_some_and(|own| own.tag == tag) => {
                 let error = match outcome {
                     BusOutcome::Continue => return None,
-                    BusOutcome::Eos => "A captura da tela terminou.".to_owned(),
-                    BusOutcome::Error(err) => format!("A transmissão parou com um erro: {err}"),
+                    // Stopped from the system (GNOME's top bar, KDE's tray):
+                    // as if "Parar de transmitir" was clicked.
+                    BusOutcome::Eos => {
+                        tracing::info!("the screen capture ended");
+                        None
+                    }
+                    BusOutcome::CaptureOver(detail) => {
+                        tracing::info!("the screen capture ended: {detail}");
+                        None
+                    }
+                    BusOutcome::Error(err) => {
+                        Some(format!("A transmissão parou com um erro: {err}"))
+                    }
                 };
-                self.stop_sharing(Some(error));
+                self.stop_sharing(error);
                 stay.signaling
                     .send(ClientMessage::Sharing { sharing: false });
                 None
@@ -1440,16 +1453,28 @@ enum BusOutcome {
     Continue,
     Eos,
     Error(String),
+    /// The screen capture ended or failed ([`crate::sender::SCREEN_SOURCE`]).
+    CaptureOver(String),
 }
 
 fn bus_outcome(msg: &gst::Message) -> BusOutcome {
     match msg.view() {
-        gst::MessageView::Error(err) => BusOutcome::Error(format!(
-            "{} (from {:?}: {:?})",
-            err.error(),
-            err.src().map(|s| s.path_string()),
-            err.debug()
-        )),
+        gst::MessageView::Error(err) => {
+            let detail = format!(
+                "{} (from {:?}: {:?})",
+                err.error(),
+                err.src().map(|s| s.path_string()),
+                err.debug()
+            );
+            if err
+                .src()
+                .is_some_and(|s| s.name() == crate::sender::SCREEN_SOURCE)
+            {
+                BusOutcome::CaptureOver(detail)
+            } else {
+                BusOutcome::Error(detail)
+            }
+        }
         gst::MessageView::Warning(w) => {
             tracing::warn!("{} ({:?})", w.error(), w.debug());
             BusOutcome::Continue
@@ -1643,5 +1668,30 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_end_of_the_screen_capture_is_no_error() {
+        gst::init().unwrap();
+        let error = |name: &str| {
+            let element = gst::ElementFactory::make("fakesrc")
+                .name(name)
+                .build()
+                .unwrap();
+            gst::message::Error::builder(
+                gst::ResourceError::Failed,
+                "stream error: target not found",
+            )
+            .src(&element)
+            .build()
+        };
+        assert!(matches!(
+            bus_outcome(&error(crate::sender::SCREEN_SOURCE)),
+            BusOutcome::CaptureOver(_)
+        ));
+        assert!(matches!(
+            bus_outcome(&error("encoder")),
+            BusOutcome::Error(_)
+        ));
     }
 }
