@@ -93,7 +93,7 @@ Abra **Harmony** pelo menu de aplicativos, ou rode `harmony` no terminal.
 - **Chat:** o botão *Chat* no topo abre o painel de mensagens (com o número de mensagens não lidas). As mensagens vão direto para quem está na sala, não passam por servidor e não ficam guardadas: quem entra depois não vê as anteriores.
 - **Voz:** o botão do microfone fica no topo; o botão de pessoas mostra quem está na sala, o volume de cada um e quem está falando.
 
-Quem tem o app instalado pode simplesmente clicar no link do convite: a página abre o Harmony direto na sala (link `harmony://<endereço>/s/<id>`). Pelo terminal: `harmony 'https://…trycloudflare.com/s/<id>'`.
+Quem tem o app instalado pode simplesmente clicar no link do convite: a página abre o Harmony com o convite preenchido, e você entra ao clicar em "Entrar" (link `harmony://<endereço>/s/<id>`). Pelo terminal: `harmony 'https://…trycloudflare.com/s/<id>'`.
 
 ### Linha de comando
 
@@ -186,5 +186,5 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [x] v0.6: imagens, vídeos e arquivos no chat
 - [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
-- [ ] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala mais fechado; lista em `docs/contexto.md`)
+- [ ] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (já feitos: link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle; falta: servidor da sala mais fechado e outros; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

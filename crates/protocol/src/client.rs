@@ -113,7 +113,8 @@ pub async fn connect(url: &str) -> Result<(SignalingSender, SignalingReceiver), 
             match frame {
                 Ok(Message::Text(text)) => match serde_json::from_str(text.as_str()) {
                     Ok(msg) => {
-                        if in_tx.send(msg).is_err() {
+                        let msg: ServerMessage = msg;
+                        if in_tx.send(msg.with_clean_names()).is_err() {
                             break;
                         }
                     }

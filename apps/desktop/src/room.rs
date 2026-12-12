@@ -126,7 +126,10 @@ fn describe(err: &anyhow::Error) -> String {
                     "Essa sala não existe mais. Peça um link novo a quem abriu a sala.".into()
                 }
                 ErrorCode::RoomFull => "A sala está cheia (até 5 pessoas).".into(),
-                ErrorCode::InvalidName => "Use um nome de 1 a 32 caracteres.".into(),
+                ErrorCode::InvalidName => {
+                    "Use um nome de 1 a 32 caracteres, numa linha só e sem símbolos de controle."
+                        .into()
+                }
                 _ => format!("A sala recusou a entrada: {code}."),
             }
         }

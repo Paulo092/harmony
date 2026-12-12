@@ -22,6 +22,6 @@ pub use chat::{
 pub use image::{ImageFormat, ImageInfo, image_info};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
-    ServerMessage, Stream,
+    ServerMessage, Stream, display_name, valid_name,
 };
 pub use room_id::{APP_SCHEME, RoomId, RoomIdError, invite_from_link, signaling_url_from_invite};

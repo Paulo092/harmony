@@ -30,7 +30,7 @@ pub const FILE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Characters that change the direction of the text around them: a name
 /// could use them to hide its real extension (`foto\u{202e}gnp.exe`).
-const BIDI_CONTROLS: [char; 11] = [
+pub(crate) const BIDI_CONTROLS: [char; 11] = [
     '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
     '\u{2067}', '\u{2068}', '\u{2069}',
 ];
@@ -197,15 +197,16 @@ fn clean_text(text: &str) -> Result<String, ChatError> {
     let text: String = text
         .trim()
         .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !BIDI_CONTROLS.contains(c))
         .collect();
+    let text = text.trim();
     if text.is_empty() {
         return Err(ChatError::Empty);
     }
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(ChatError::TooLong);
     }
-    Ok(text)
+    Ok(text.to_owned())
 }
 
 #[cfg(test)]
@@ -291,6 +292,17 @@ mod tests {
                 video: false
             }
         );
+    }
+
+    #[test]
+    fn text_loses_direction_controls() {
+        assert_eq!(
+            ChatMessage::text("veja foto\u{202e}gnp.exe\u{2069} aqui"),
+            Ok(ChatMessage::Text {
+                text: "veja fotognp.exe aqui".into()
+            })
+        );
+        assert_eq!(ChatMessage::text(" \u{202e} "), Err(ChatError::Empty));
     }
 
     #[test]

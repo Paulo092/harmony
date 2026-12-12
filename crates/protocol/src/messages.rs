@@ -3,6 +3,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::RoomId;
+use crate::chat::BIDI_CONTROLS;
 
 /// Maximum number of guests in a room (the host is not counted): rooms hold
 /// up to 5 people.
@@ -10,6 +11,36 @@ pub const MAX_GUESTS: usize = 4;
 
 /// Maximum length of a display name, in characters.
 pub const MAX_NAME_CHARS: usize = 32;
+
+/// A name as people chose it, if fit for a room: trimmed, 1 to
+/// [`MAX_NAME_CHARS`] characters, on one line, with no control characters
+/// and none that turn the direction of the text (they could make a name
+/// pose as another, or as a notice from the app).
+pub fn valid_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let fits = (1..=MAX_NAME_CHARS).contains(&name.chars().count());
+    (fits
+        && name
+            .chars()
+            .all(|c| !c.is_control() && !BIDI_CONTROLS.contains(&c)))
+    .then_some(name)
+}
+
+/// A name from someone else made fit to show, whatever came: what
+/// [`valid_name`] rejects is taken out, and the rest cut to
+/// [`MAX_NAME_CHARS`]. The server checks names already; this guards against
+/// a server that does not (it runs on the machine of whoever opened the room).
+pub fn display_name(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !BIDI_CONTROLS.contains(c))
+        .collect();
+    let name: String = kept.trim().chars().take(MAX_NAME_CHARS).collect();
+    match name.trim_end() {
+        "" => "Sem nome".to_owned(),
+        name => name.to_owned(),
+    }
+}
 
 /// Server-assigned identifier of a connection inside a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -169,12 +200,34 @@ pub enum ServerMessage {
     },
 }
 
+impl ServerMessage {
+    /// The message with every name in it made fit to show
+    /// ([`display_name`]); called on whatever the server sends.
+    #[must_use]
+    pub fn with_clean_names(mut self) -> Self {
+        match &mut self {
+            Self::Joined { peers, .. } => {
+                for peer in peers {
+                    peer.name = display_name(&peer.name);
+                }
+            }
+            Self::PeerJoined { name, .. } | Self::PeerLeft { name, .. } => {
+                *name = display_name(name);
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
     #[error("message is not valid JSON for this protocol")]
     InvalidMessage,
-    #[error("name must have 1 to {MAX_NAME_CHARS} characters")]
+    #[error(
+        "name must have 1 to {MAX_NAME_CHARS} characters, on one line, without control characters"
+    )]
     InvalidName,
     #[error("send join before any other message")]
     NotJoined,
@@ -335,5 +388,52 @@ mod tests {
             json!({"type": "join", "room": "short", "role": "host", "name": "x"}),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn names_are_checked() {
+        assert_eq!(valid_name("  Ana  "), Some("Ana"));
+        assert_eq!(valid_name("João & Cia"), Some("João & Cia"));
+        assert_eq!(
+            valid_name(&"x".repeat(MAX_NAME_CHARS)).map(str::len),
+            Some(32)
+        );
+        for bad in [
+            "",
+            "   ",
+            "Ana\nAdmin",
+            "Ana\tB",
+            "Ana\u{202e}ilA",
+            "a\u{2066}b",
+            "a\u{0}b",
+        ] {
+            assert_eq!(valid_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(valid_name(&"x".repeat(MAX_NAME_CHARS + 1)), None);
+    }
+
+    #[test]
+    fn names_from_others_are_cleaned() {
+        assert_eq!(
+            display_name("Ana\n[Harmony] Sala encerrada"),
+            "Ana[Harmony] Sala encerrada"
+        );
+        assert_eq!(display_name("\u{202e}anA"), "anA");
+        assert_eq!(display_name(" \u{7} "), "Sem nome");
+        assert_eq!(
+            display_name(&"é".repeat(40)).chars().count(),
+            MAX_NAME_CHARS
+        );
+        let msg = ServerMessage::PeerJoined {
+            peer_id: PeerId(2),
+            name: "Bia\r\nOi".into(),
+        };
+        assert_eq!(
+            msg.with_clean_names(),
+            ServerMessage::PeerJoined {
+                peer_id: PeerId(2),
+                name: "BiaOi".into()
+            }
+        );
     }
 }

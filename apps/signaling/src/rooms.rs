@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harmony_protocol::{
-    ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
-    RoomId, ServerMessage,
+    ClientMessage, ErrorCode, IceServer, MAX_GUESTS, PeerId, PeerInfo, Role, RoomId, ServerMessage,
+    valid_name,
 };
 use tokio::sync::mpsc;
 
@@ -55,10 +55,9 @@ impl Rooms {
         ice_servers: Vec<IceServer>,
         outbox: Outbox,
     ) -> Result<PeerId, ErrorCode> {
-        let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        let Some(name) = valid_name(name) else {
             return Err(ErrorCode::InvalidName);
-        }
+        };
         match (role, self.rooms.get(&room_id)) {
             (Role::Host, Some(_)) => return Err(ErrorCode::RoomExists),
             (Role::Guest, None) => return Err(ErrorCode::RoomNotFound),
@@ -192,6 +191,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::*;
+    use harmony_protocol::MAX_NAME_CHARS;
 
     fn room() -> RoomId {
         "0123456789abcdef0123456789abcdef".parse().unwrap()
@@ -241,6 +241,12 @@ mod tests {
             join(&mut rooms, Role::Host, &long).0,
             Err(ErrorCode::InvalidName)
         );
+        for bad in ["Ana\nAdmin", "Ana\u{202e}ilA"] {
+            assert_eq!(
+                join(&mut rooms, Role::Host, bad).0,
+                Err(ErrorCode::InvalidName)
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 use harmony_audio_patchbay::{AppKey, AudioApp, AudioInput, Patchbay};
+use harmony_protocol::{MAX_NAME_CHARS, display_name};
 
 use crate::room::RoomOptions;
 use crate::room_page::room_page;
@@ -19,7 +20,6 @@ use crate::share::AudioChoice;
 use crate::widgets::{self, label, paragraph, section, text_button};
 
 const HOME: &str = "home";
-const MAX_NAME_CHARS: usize = 32;
 /// The line between the halves of the home card, by how they are placed.
 const SECOND_BESIDE: &str = "harmony-beside";
 const SECOND_BELOW: &str = "harmony-below";
@@ -79,15 +79,11 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     });
     window.present();
 
-    // Opened from an invite: straight into the room, as clicking it would.
-    if let Some(link) = link {
-        let name = valid_name(&default_name()).unwrap_or_else(|| "Convidado".into());
-        let options = RoomOptions {
-            link: Some(link),
-            name,
-            microphone: Microphone::Default,
-        };
-        nav.push(&room_page(&ui, options));
+    // Opened from an invite: the link is filled in on the home page, and the
+    // room only opens on "Entrar". A web page can open `harmony://` links;
+    // it must not take anyone into a stranger's room with the microphone on.
+    if link.is_some() {
+        ui.toast("Convite aberto: confira seu nome e o microfone e clique em Entrar");
     }
 }
 
@@ -255,7 +251,10 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         let mic = mic.clone();
         move |link: Option<String>| {
             let Some(name) = valid_name(&name.text()) else {
-                ui.error("Nome inválido", "Use um nome de 1 a 32 caracteres.");
+                ui.error(
+                    "Nome inválido",
+                    "Use um nome de 1 a 32 caracteres, numa linha só e sem símbolos de controle.",
+                );
                 return;
             };
             let options = RoomOptions {
@@ -676,10 +675,9 @@ fn default_name() -> String {
     } else {
         real
     };
-    name.chars().take(MAX_NAME_CHARS).collect()
+    display_name(&name)
 }
 
 fn valid_name(text: &str) -> Option<String> {
-    let name = text.trim();
-    (!name.is_empty() && name.chars().count() <= MAX_NAME_CHARS).then(|| name.to_owned())
+    harmony_protocol::valid_name(text).map(str::to_owned)
 }

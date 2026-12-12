@@ -1,7 +1,7 @@
 //! Harmony desktop app: a room with voice, chat and shared screens.
 //!
 //! `harmony [invite link]` opens the window; with a link it fills it in on
-//! the home page and enters the room. `harmony --check` lists the
+//! the home page (the room opens on "Entrar", never by itself). `harmony --check` lists the
 //! GStreamer elements found (diagnostics, also for the AppImage).
 
 mod appimage;
