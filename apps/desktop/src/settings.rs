@@ -189,8 +189,11 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     let videos = slider(current.videos);
 
     content.append(&section("Sons"));
-    content.append(&music_title);
-    content.append(&music);
+    // Only when the app was built with music (`sounds::has_home_music`).
+    if sounds::has_home_music() {
+        content.append(&music_title);
+        content.append(&music);
+    }
     content.append(&label("Sons da interface", &[]));
     content.append(&interface);
     content.append(&label("Vídeos do chat", &[]));

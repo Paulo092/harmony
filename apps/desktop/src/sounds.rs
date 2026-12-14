@@ -1,8 +1,8 @@
 //! Interface sounds, built into the binary (`data/sounds/`). The folder also
 //! holds sounds for features that do not exist yet (mentions, join
 //! requests, saved clips, transmission sound on/off); they get a variant
-//! here when those arrive. Also the home page's music ([`HomeMusic`],
-//! `data/music/`).
+//! here when those arrive. Also the home page's music ([`HomeMusic`]),
+//! when the build found one in `data/music/` (see `build.rs`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -54,9 +54,14 @@ pub(crate) fn play(sound: Sound) {
     }
 }
 
-/// The home page's music: Opus in WebM, so it needs only the plugins the
-/// chat's videos already use.
-const HOME_MUSIC: &[u8] = include_bytes!("../data/music/home.webm");
+// The home page's music, if the build found one (`build.rs`): Opus in WebM,
+// so it needs only the plugins the chat's videos already use.
+include!(concat!(env!("OUT_DIR"), "/home_music.rs"));
+
+/// Whether the app has music for the home page.
+pub(crate) fn has_home_music() -> bool {
+    HOME_MUSIC.is_some()
+}
 /// At full slider: in the background, well under the interface sounds.
 const MUSIC_VOLUME: f64 = 0.3;
 
@@ -107,7 +112,7 @@ impl HomeMusic {
     }
 
     fn start(self: &Rc<Self>) {
-        if self.broken.get() {
+        if self.broken.get() || HOME_MUSIC.is_none() {
             return;
         }
         if self.music.borrow().is_none() {
@@ -126,7 +131,8 @@ impl HomeMusic {
     }
 
     fn open(self: &Rc<Self>) -> anyhow::Result<Music> {
-        let music = Music::new(glib::Bytes::from_static(HOME_MUSIC), volume())?;
+        let track = HOME_MUSIC.ok_or_else(|| anyhow::anyhow!("no music built in"))?;
+        let music = Music::new(glib::Bytes::from_static(track), volume())?;
         let bus = music
             .bus()
             .ok_or_else(|| anyhow::anyhow!("pipeline without a bus"))?;
