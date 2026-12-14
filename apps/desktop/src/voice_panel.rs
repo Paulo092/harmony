@@ -44,7 +44,7 @@ impl Line {
     fn new(name: &str, peer: Option<PeerId>) -> Self {
         let who = Who::from(peer);
         faces::set_name(who, name);
-        let avatar = faces::avatar(who, name, 28);
+        let avatar = faces::voice_avatar(who, name, 28);
         faces::opens_card(&avatar, who);
         let name = label(name, &[]);
         let status = label("", &["harmony-muted", "harmony-small"]);
@@ -161,7 +161,7 @@ impl VoicePanel {
         people.append(&title);
         people.append(&me.content);
 
-        let own_avatar = faces::avatar(Who::Me, own_name, 32);
+        let own_avatar = faces::voice_avatar(Who::Me, own_name, 32);
         faces::opens_card(&own_avatar, Who::Me);
         let own_status = label("", &["harmony-muted", "harmony-small"]);
         let texts = gtk::Box::builder()

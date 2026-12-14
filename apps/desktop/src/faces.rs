@@ -43,6 +43,10 @@ struct Face {
     bio: String,
     color: Option<u32>,
     avatar: Option<gdk::Paintable>,
+    /// The same picture for the room's sidebar, where an animation may
+    /// move only while the person speaks; its own copy, so the card and
+    /// the chat keep moving.
+    voice_avatar: Option<gdk::Paintable>,
     banner: Option<gdk::Paintable>,
     /// The bytes the pictures came from, so the same picture is not
     /// decoded again.
@@ -50,11 +54,20 @@ struct Face {
     banner_bytes: Option<glib::Bytes>,
     /// Counts changes to what shows: profiles and decoded pictures.
     generation: u64,
-    /// Speaking now (the avatar may move only then: "Sons").
+    /// Speaking now (the sidebar's avatar may move only then).
     speaking: bool,
-    /// Shown in the profile editor: moves whatever the setting.
-    previewing: bool,
-    avatars: Vec<glib::WeakRef<gtk::Box>>,
+    /// Avatars on screen; `true`: one of the sidebar's.
+    avatars: Vec<(glib::WeakRef<gtk::Box>, bool)>,
+}
+
+impl Face {
+    fn image(&self, follows_voice: bool) -> Option<gdk::Paintable> {
+        if follows_voice {
+            self.voice_avatar.clone()
+        } else {
+            self.avatar.clone()
+        }
+    }
 }
 
 thread_local! {
@@ -71,6 +84,17 @@ fn with_face<R>(who: Who, f: impl FnOnce(&mut Face) -> R) -> R {
 /// A round avatar: the picture of `who`'s profile, or the initial of
 /// `name` in their colour. Follows later changes of either.
 pub(crate) fn avatar(who: Who, name: &str, size: i32) -> gtk::Box {
+    make_avatar(who, name, size, false)
+}
+
+/// An avatar for the room's sidebar (the list and our own bar): with
+/// "Fotos animadas só se mexem quando a pessoa fala" on, an animated
+/// picture moves only while `who` speaks.
+pub(crate) fn voice_avatar(who: Who, name: &str, size: i32) -> gtk::Box {
+    make_avatar(who, name, size, true)
+}
+
+fn make_avatar(who: Who, name: &str, size: i32, follows_voice: bool) -> gtk::Box {
     let initial = gtk::Label::builder()
         .label(initial(name))
         .hexpand(true)
@@ -95,9 +119,9 @@ pub(crate) fn avatar(who: Who, name: &str, size: i32) -> gtk::Box {
         if face.name.is_empty() {
             face.name = name.to_owned();
         }
-        face.avatars.retain(|w| w.upgrade().is_some());
-        face.avatars.push(root.downgrade());
-        face.avatar.clone()
+        face.avatars.retain(|(w, _)| w.upgrade().is_some());
+        face.avatars.push((root.downgrade(), follows_voice));
+        face.image(follows_voice)
     });
     show_avatar(&root, None, image.as_ref());
     root
@@ -120,18 +144,17 @@ fn show_avatar(root: &gtk::Box, name: Option<&str>, image: Option<&gdk::Paintabl
 }
 
 fn refresh(who: Who) {
-    let (name, image, avatars) = with_face(who, |face| {
-        face.avatars.retain(|w| w.upgrade().is_some());
+    let (name, avatars) = with_face(who, |face| {
+        face.avatars.retain(|(w, _)| w.upgrade().is_some());
         (
             face.name.clone(),
-            face.avatar.clone(),
             face.avatars
                 .iter()
-                .filter_map(|w| w.upgrade())
+                .filter_map(|(w, voice)| Some((w.upgrade()?, face.image(*voice))))
                 .collect::<Vec<_>>(),
         )
     });
-    for root in avatars {
+    for (root, image) in avatars {
         show_avatar(&root, Some(&name), image.as_ref());
     }
 }
@@ -160,6 +183,7 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
             face.avatar_bytes = profile.avatar.clone();
             if profile.avatar.is_none() {
                 face.avatar = None;
+                face.voice_avatar = None;
             }
         }
         if decode_banner {
@@ -191,7 +215,14 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
                     return false;
                 }
                 match part {
-                    ProfilePart::Avatar => face.avatar = image,
+                    ProfilePart::Avatar => {
+                        face.voice_avatar =
+                            match image.as_ref().and_then(|i| i.downcast_ref::<Animated>()) {
+                                Some(animated) => Some(animated.twin().upcast()),
+                                None => image.clone(),
+                            };
+                        face.avatar = image;
+                    }
                     ProfilePart::Banner => face.banner = image,
                 }
                 face.generation += 1;
@@ -205,15 +236,15 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
     }
 }
 
-/// Whether `who`'s animated avatar moves now.
+/// Whether the sidebar's animated avatar of `face` moves now.
 fn play_or_hold(face: &Face) {
     if let Some(animated) = face
-        .avatar
+        .voice_avatar
         .as_ref()
         .and_then(|a| a.downcast_ref::<Animated>())
     {
         let only_speaking = crate::settings::sound().animate_when_speaking;
-        animated.set_playing(!only_speaking || face.speaking || face.previewing);
+        animated.set_playing(!only_speaking || face.speaking);
     }
 }
 
@@ -229,14 +260,6 @@ pub(crate) fn voice(event: &VoiceEvent) {
             play_or_hold(face);
         });
     }
-}
-
-/// Our own avatar moves while the profile editor shows it.
-pub(crate) fn set_previewing(previewing: bool) {
-    with_face(Who::Me, |face| {
-        face.previewing = previewing;
-        play_or_hold(face);
-    });
 }
 
 /// Applies the "only while speaking" setting to everyone, now and when it
@@ -383,6 +406,14 @@ impl Animated {
     }
 
     /// Moves (`true`) or holds on the frame it is on.
+    /// Another copy of the same animation, moving on its own.
+    fn twin(&self) -> Self {
+        match self.imp().animation.borrow().as_ref() {
+            Some(animation) => Self::new(animation),
+            None => glib::Object::new(),
+        }
+    }
+
     /// Held, it goes back to its first frame; moving again, it starts
     /// from there.
     fn set_playing(&self, playing: bool) {

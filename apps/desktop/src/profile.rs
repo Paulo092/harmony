@@ -545,9 +545,7 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
         move || glib::ControlFlow::from(refresh())
     });
     let tick = RefCell::new(Some(tick));
-    faces::set_previewing(true);
     dialog.connect_closed(move |_| {
-        faces::set_previewing(false);
         if let Some(tick) = tick.borrow_mut().take() {
             tick.remove();
         }
