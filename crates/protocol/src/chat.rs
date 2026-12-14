@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::profile::{ProfileImage, ProfilePart, checked_color, clean_bio};
+
 /// Label of the data channel carrying [`ChatMessage`]s.
 pub const CHAT_CHANNEL: &str = "chat";
 /// Label of the data channel carrying the bytes of files ([`FileChunk`]).
@@ -61,6 +63,18 @@ pub enum ChatMessage {
     FileGone {
         id: u32,
     },
+    /// The sender's profile (see [`crate::profile`]), sent when the chat
+    /// opens and whenever it changes. `color` is `0xRRGGBB`.
+    Profile {
+        #[serde(default)]
+        bio: String,
+        #[serde(default)]
+        color: Option<u32>,
+        #[serde(default)]
+        avatar: Option<ProfileImage>,
+        #[serde(default)]
+        banner: Option<ProfileImage>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -105,6 +119,22 @@ impl ChatMessage {
         })
     }
 
+    /// A profile: the text is cleaned up ([`clean_bio`]); a colour or a
+    /// picture that cannot be is left out.
+    pub fn profile(
+        bio: &str,
+        color: Option<u32>,
+        avatar: Option<ProfileImage>,
+        banner: Option<ProfileImage>,
+    ) -> Self {
+        Self::Profile {
+            bio: clean_bio(bio),
+            color: checked_color(color),
+            avatar: ProfileImage::checked(avatar, ProfilePart::Avatar),
+            banner: ProfileImage::checked(banner, ProfilePart::Banner),
+        }
+    }
+
     /// Parses and checks a message received from another participant.
     pub fn from_json(json: &str) -> Result<Self, ChatError> {
         let msg: Self =
@@ -118,6 +148,12 @@ impl ChatMessage {
                 image,
                 video,
             } => Self::file(id, &name, size, image, video),
+            Self::Profile {
+                bio,
+                color,
+                avatar,
+                banner,
+            } => Ok(Self::profile(&bio, color, avatar, banner)),
             other => Ok(other),
         }
     }
@@ -212,6 +248,31 @@ fn clean_text(text: &str) -> Result<String, ChatError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_round_trip_and_cleanup() {
+        let avatar = ProfileImage {
+            id: 7,
+            size: 5000,
+            sha256: "0f".repeat(32),
+        };
+        let sent = ChatMessage::profile("  sobre mim  ", Some(0xff7a1a), Some(avatar), None);
+        let json = sent.to_json();
+        assert_eq!(ChatMessage::from_json(&json), Ok(sent));
+        assert!(json.contains(r#""type":"profile""#));
+
+        // Only the type: an empty profile.
+        let empty = ChatMessage::from_json(r#"{"type":"profile"}"#).unwrap();
+        assert_eq!(empty, ChatMessage::profile("", None, None, None));
+
+        // A bad colour and a bad hash are left out, the rest stays.
+        let odd = r#"{"type":"profile","bio":"oi","color":99999999,
+            "banner":{"id":1,"size":10,"sha256":"xyz"}}"#;
+        assert_eq!(
+            ChatMessage::from_json(odd),
+            Ok(ChatMessage::profile("oi", None, None, None))
+        );
+    }
 
     #[test]
     fn text_round_trip() {

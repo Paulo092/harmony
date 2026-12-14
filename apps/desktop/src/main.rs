@@ -8,7 +8,9 @@
 mod appimage;
 mod chat_panel;
 mod clip_view;
+mod faces;
 mod logfile;
+mod profile;
 mod relay;
 mod room;
 mod room_page;
@@ -89,6 +91,8 @@ fn main() -> anyhow::Result<glib::ExitCode> {
         .build();
     app.connect_startup(|_| {
         widgets::load_style();
+        // Our own face, everywhere it shows.
+        profile::current();
         // The window's own icon (on X11, `_NET_WM_ICON`), found in the icon
         // theme: installed by the packages, inside the AppImage. GNOME shows
         // it when it cannot tell which menu entry a window belongs to.

@@ -18,6 +18,8 @@ use harmony_protocol::{PeerId, RoomId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::chat_panel::ChatPanel;
+use crate::faces::{self, Who};
+use crate::profile;
 use crate::room::{self, RoomOptions, RoomUpdate};
 use crate::share::{self, AudioChoice, ShareHandle, ShareOptions, ShareUpdate};
 use crate::sounds::{self, Sound};
@@ -134,6 +136,16 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     let handle = room::start(options, tx);
     ui.state.borrow_mut().stop = Some(handle.stop);
     let controls = handle.controls;
+    // Our profile now, and again whenever it changes, while in the room.
+    let _ = controls.send(SessionControl::SetProfile(Box::new(profile::current())));
+    profile::watch({
+        let controls = controls.clone();
+        move |ours| {
+            controls
+                .send(SessionControl::SetProfile(Box::new(ours.clone())))
+                .is_ok()
+        }
+    });
 
     // ---- stage
     let picture = gtk::Picture::builder()
@@ -662,6 +674,7 @@ impl Room {
                 }
                 self.voice.remove(peer);
                 self.chat.left(peer);
+                faces::forget(peer);
                 self.remove_tile(peer);
                 self.watchers.borrow_mut().remove(&peer);
                 self.refresh_own();
@@ -731,6 +744,7 @@ impl Room {
                 self.show_banner("A conexão caiu. Reconectando…");
             }
             RoomEvent::Voice(event) => self.voice.update(&event),
+            RoomEvent::Profile { peer, profile } => faces::set_profile(Who::Peer(peer), &profile),
             RoomEvent::Chat(event) => {
                 let shown = match &event {
                     ChatEvent::Received { from, text } => {
@@ -755,6 +769,7 @@ impl Room {
     }
 
     fn finished(&self, result: Result<RoomEnd, String>) {
+        faces::forget_everyone();
         if let Some(handler) = self.fullscreen_handler.borrow_mut().take() {
             self.ui.window.disconnect(handler);
         }

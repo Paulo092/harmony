@@ -13,15 +13,20 @@ mod chat;
 pub mod client;
 mod image;
 mod messages;
+mod profile;
 mod room_id;
 
 pub use chat::{
     CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
     MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, check_file_size, clean_file_name,
 };
-pub use image::{ImageFormat, ImageInfo, image_info};
+pub use image::{ImageFormat, ImageInfo, gif_frames, image_info};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     ServerMessage, Stream, display_name, valid_name,
+};
+pub use profile::{
+    MAX_ANIMATION_FRAMES, MAX_BIO_CHARS, ProfileImage, ProfileImageError, ProfileImageInfo,
+    ProfilePart, check_profile_image, clean_bio,
 };
 pub use room_id::{APP_SCHEME, RoomId, RoomIdError, invite_from_link, signaling_url_from_invite};

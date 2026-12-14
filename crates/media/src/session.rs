@@ -35,6 +35,7 @@ use crate::chat::{ChatIncoming, Outbox};
 use crate::clip::is_video;
 use crate::ice::WebrtcIce;
 use crate::mesh::Mesh;
+use crate::profile::{self, Profile, Profiles};
 use crate::receiver::{DEFAULT_LATENCY_MS, Receiver, ReceiverConfig};
 use crate::sender::{Sender, SenderConfig, SenderLink};
 use crate::voice::{Microphone, Speaker, SpeakingTracker};
@@ -136,6 +137,8 @@ pub enum SessionControl {
         peer: PeerId,
         volume: f64,
     },
+    /// Our profile, sent to everyone now and to whoever comes later.
+    SetProfile(Box<Profile>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +203,12 @@ pub enum RoomEvent {
     Reconnecting,
     Voice(VoiceEvent),
     Chat(ChatEvent),
+    /// Someone's profile, as far as it came: again when a picture arrives
+    /// or they change it.
+    Profile {
+        peer: PeerId,
+        profile: Box<Profile>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,6 +700,9 @@ struct Room {
     wishes: HashMap<PeerId, Wish>,
     /// Files we sent, for whoever asks for them.
     outbox: Arc<Outbox>,
+    /// Our profile, as announced.
+    own_profile: Option<ChatMessage>,
+    profiles: Profiles,
 }
 
 /// One stay in the room, between joining and leaving (or dropping out).
@@ -723,6 +735,8 @@ impl Room {
             own: None,
             wishes: HashMap::new(),
             outbox: Arc::default(),
+            own_profile: None,
+            profiles: Profiles::default(),
         }
     }
 
@@ -987,8 +1001,40 @@ impl Room {
         }
     }
 
-    fn chat(&self, stay: &Stay, incoming: ChatIncoming) {
+    fn chat(&mut self, stay: &Stay, incoming: ChatIncoming) {
         let event = match incoming {
+            ChatIncoming::Message {
+                from,
+                message: message @ ChatMessage::Profile { .. },
+            } => {
+                if let Some(profile) = self.profiles.announced(from, message) {
+                    self.show_profile(from, profile);
+                }
+                self.fetch_profile(stay, from);
+                return;
+            }
+            ChatIncoming::Ready { peer } => {
+                if let Some(ours) = &self.own_profile {
+                    stay.mesh.send_chat_to(peer, ours);
+                }
+                // Pictures we could not ask for before their files channel
+                // opened.
+                self.fetch_profile(stay, peer);
+                return;
+            }
+            ChatIncoming::Progress { from, id, .. } if self.profiles.is_fetching(from, id) => {
+                return;
+            }
+            ChatIncoming::Complete { from, id, data } if self.profiles.is_fetching(from, id) => {
+                if let Some(profile) = self.profiles.arrived(from, id, data) {
+                    self.show_profile(from, profile);
+                }
+                return;
+            }
+            ChatIncoming::Failed { from, id } if self.profiles.failed(from, id) => {
+                tracing::info!(%from, id, "a profile picture did not come");
+                return;
+            }
             ChatIncoming::Message {
                 from,
                 message: ChatMessage::Text { text },
@@ -1026,8 +1072,29 @@ impl Room {
         self.emit(RoomEvent::Chat(event));
     }
 
+    fn show_profile(&self, peer: PeerId, profile: Profile) {
+        self.emit(RoomEvent::Profile {
+            peer,
+            profile: Box::new(profile),
+        });
+    }
+
+    /// Asks `peer` for the pictures of their profile we lack.
+    fn fetch_profile(&mut self, stay: &Stay, peer: PeerId) {
+        for wanted in self.profiles.missing(peer) {
+            if stay.mesh.request_file(peer, wanted.id, wanted.size) {
+                self.profiles.fetching(peer, wanted.id);
+            }
+        }
+    }
+
     fn control(&mut self, stay: &mut Stay, control: SessionControl) {
         match control {
+            SessionControl::SetProfile(ours) => {
+                let message = profile::announce(&ours, &self.outbox);
+                stay.mesh.send_chat(&message);
+                self.own_profile = Some(message);
+            }
             SessionControl::SetMuted(muted) => {
                 self.muted = muted;
                 stay.mesh.set_muted(muted);
@@ -1209,6 +1276,7 @@ impl Room {
     /// transmission to them.
     fn left(&mut self, stay: &mut Stay, peer: PeerId) {
         self.speaking.forget(peer);
+        self.profiles.forget(peer);
         stay.reached.remove(&peer);
         if stay.sharers.remove(&peer) {
             self.emit(RoomEvent::Sharing {

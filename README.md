@@ -188,6 +188,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [x] v0.6: imagens, vídeos e arquivos no chat
 - [x] v1.0: app completo, salas de até 5 pessoas, link `harmony://`, menu de sons, registro do app no modo desenvolvedor
-- [ ] Depois da v1.0: taxa de vídeo que se adapta à internet, sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
+- [x] v1.1: perfil com foto, fundo, cor e descrição (GIF animado vale)
+- [ ] Depois: taxa de vídeo que se adapta à internet, sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

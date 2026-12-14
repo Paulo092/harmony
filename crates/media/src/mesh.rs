@@ -112,6 +112,11 @@ impl Mesh {
         self.chat.send(message)
     }
 
+    /// Sends a chat message to `peer` only; `false` if it could not go.
+    pub fn send_chat_to(&self, peer: PeerId, message: &ChatMessage) -> bool {
+        self.chat.send_one(peer, message)
+    }
+
     /// Asks `peer` for a file they announced; `false` if it cannot be now.
     pub fn request_file(&self, peer: PeerId, id: u32, size: u64) -> bool {
         self.chat.request(peer, id, size)

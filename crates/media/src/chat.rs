@@ -25,6 +25,7 @@ use gstreamer as gst;
 use gstreamer_webrtc as gst_webrtc;
 use harmony_protocol::{
     CHAT_CHANNEL, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk, MAX_FILE_BYTES, PeerId,
+    ProfilePart,
 };
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
@@ -62,12 +63,17 @@ pub enum ChatIncoming {
     },
     /// It will not come (the sender no longer has it, or left).
     Failed { from: PeerId, id: u32 },
+    /// Both channels with `peer` are open: messages and files reach them.
+    /// May come more than once.
+    Ready { peer: PeerId },
 }
 
-/// Files we sent, kept for whoever asks for them; outlives reconnections.
+/// Files we sent, kept for whoever asks for them, and the pictures of our
+/// profile, kept for as long as they are ours; outlives reconnections.
 #[derive(Debug, Default)]
 pub struct Outbox {
     files: Mutex<VecDeque<(u32, glib::Bytes)>>,
+    pinned: Mutex<HashMap<ProfilePart, (u32, glib::Bytes)>>,
     next_id: AtomicU32,
 }
 
@@ -88,7 +94,33 @@ impl Outbox {
         id
     }
 
-    fn get(&self, id: u32) -> Option<glib::Bytes> {
+    /// Keeps `data` as our profile's `part` (`None`: there is none), in
+    /// place of the one before; returns its id.
+    pub(crate) fn pin(&self, part: ProfilePart, data: Option<glib::Bytes>) -> Option<u32> {
+        let mut pinned = self.pinned.lock().ok()?;
+        let Some(data) = data else {
+            pinned.remove(&part);
+            return None;
+        };
+        if let Some((id, old)) = pinned.get(&part)
+            && *old == data
+        {
+            return Some(*id);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        pinned.insert(part, (id, data));
+        Some(id)
+    }
+
+    pub(crate) fn get(&self, id: u32) -> Option<glib::Bytes> {
+        if let Some(data) = self
+            .pinned
+            .lock()
+            .ok()
+            .and_then(|p| p.values().find(|(i, _)| *i == id).map(|(_, d)| d.clone()))
+        {
+            return Some(data);
+        }
         let files = self.files.lock().ok()?;
         files.iter().find(|(i, _)| *i == id).map(|(_, d)| d.clone())
     }
@@ -214,7 +246,13 @@ impl Chat {
                 tracing::warn!(%peer, "ignoring binary chat message");
             });
         }
-        channel.connect_on_open(move |_| tracing::info!(%peer, label = %label, "channel open"));
+        let chat = Arc::downgrade(self);
+        channel.connect_on_open(move |_| {
+            tracing::info!(%peer, label = %label, "channel open");
+            if let Some(chat) = chat.upgrade() {
+                chat.check_ready(peer);
+            }
+        });
         let chat = Arc::downgrade(self);
         channel.connect_on_close(move |closed| {
             tracing::info!(%peer, label = ?closed.label(), "channel closed");
@@ -238,6 +276,24 @@ impl Chat {
         drop(links);
         if let Some(old) = old {
             old.close();
+        }
+        // The answering side gets channels already open.
+        self.check_ready(peer);
+    }
+
+    /// Reports [`ChatIncoming::Ready`] if both channels with `peer` are open.
+    fn check_ready(&self, peer: PeerId) {
+        let open = |c: &Option<WebRTCDataChannel>| {
+            c.as_ref()
+                .is_some_and(|c| c.ready_state() == WebRTCDataChannelState::Open)
+        };
+        let ready = self.links.lock().is_ok_and(|links| {
+            links
+                .get(&peer)
+                .is_some_and(|l| open(&l.chat) && open(&l.files))
+        });
+        if ready {
+            let _ = self.incoming.send(ChatIncoming::Ready { peer });
         }
     }
 
@@ -373,7 +429,7 @@ impl Chat {
             .count()
     }
 
-    fn send_one(&self, peer: PeerId, message: &ChatMessage) -> bool {
+    pub(crate) fn send_one(&self, peer: PeerId, message: &ChatMessage) -> bool {
         self.links.lock().is_ok_and(|links| {
             links
                 .get(&peer)

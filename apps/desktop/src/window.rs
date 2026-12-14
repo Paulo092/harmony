@@ -14,11 +14,13 @@ use tokio::sync::oneshot;
 use harmony_audio_patchbay::{AppKey, AudioApp, AudioInput, Patchbay};
 use harmony_protocol::{MAX_NAME_CHARS, display_name};
 
+use crate::faces::{self, Who};
+use crate::profile;
 use crate::room::RoomOptions;
 use crate::room_page::room_page;
 use crate::share::AudioChoice;
 use crate::sounds::HomeMusic;
-use crate::widgets::{self, label, paragraph, section, text_button};
+use crate::widgets::{label, paragraph, section, text_button};
 
 const HOME: &str = "home";
 /// The line between the halves of the home card, by how they are placed.
@@ -186,11 +188,26 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         .css_classes(["harmony-field"])
         .build();
     name.update_property(&[gtk::accessible::Property::Label("Seu nome")]);
-    let avatar = widgets::avatar(&name.text(), None, 32);
-    name.connect_changed({
-        let avatar = avatar.clone();
-        move |name| avatar.set_label(&widgets::initial(&name.text()))
+    faces::set_name(Who::Me, &name.text());
+    let avatar = faces::avatar(Who::Me, &name.text(), 32);
+    name.connect_changed(|name| faces::set_name(Who::Me, &name.text()));
+    // The avatar opens the profile, and so does a button for it.
+    avatar.set_cursor_from_name(Some("pointer"));
+    avatar.set_tooltip_text(Some("Editar seu perfil"));
+    let click = gtk::GestureClick::new();
+    click.connect_released(|gesture, _, _, _| {
+        if let Some(avatar) = gesture.widget() {
+            profile::editor(&avatar);
+        }
     });
+    avatar.add_controller(click);
+    let edit_profile = gtk::Button::builder()
+        .icon_name("document-edit-symbolic")
+        .tooltip_text("Editar seu perfil: foto, fundo, cor e uma descrição")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    edit_profile.connect_clicked(profile::editor);
     let brand = label("HARMONY", &["harmony-brand"]);
     brand.set_hexpand(true);
     let top = row(12);
@@ -202,6 +219,7 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     top.append(&brand);
     top.append(&avatar);
     top.append(&name);
+    top.append(&edit_profile);
     set_margins(&top, 20, 24);
 
     let mic = MicPicker::new();

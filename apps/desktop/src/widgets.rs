@@ -27,22 +27,7 @@ pub(crate) fn person_color(peer: PeerId) -> String {
     format!("harmony-color-{}", peer.0 % PERSON_COLORS)
 }
 
-/// A round avatar with the name's initial. `peer`: `None` for ourselves.
-pub(crate) fn avatar(name: &str, peer: Option<PeerId>, size: i32) -> gtk::Label {
-    let avatar = gtk::Label::builder()
-        .label(initial(name))
-        .width_request(size)
-        .height_request(size)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .css_classes(["harmony-avatar"])
-        .build();
-    if let Some(peer) = peer {
-        avatar.add_css_class(&person_color(peer));
-    }
-    avatar
-}
-
+/// The initial shown when someone has no picture.
 pub(crate) fn initial(name: &str) -> String {
     name.trim()
         .chars()

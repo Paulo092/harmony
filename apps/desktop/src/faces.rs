@@ -1,0 +1,604 @@
+//! How people look: the round avatar (their picture, or the name's
+//! initial), the profile card with banner, picture and text, and animated
+//! pictures (GIF), which move only while a Harmony window is in front.
+//!
+//! Every avatar on screen registers here, so a picture that arrives (or a
+//! name that changes) shows everywhere at once.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
+
+use adw::prelude::*;
+use gtk::glib::subclass::prelude::ObjectSubclassIsExt;
+use gtk::{gdk, gdk_pixbuf, gio, glib};
+use harmony_media::profile::Profile;
+use harmony_protocol::{PeerId, ProfilePart, check_profile_image};
+
+use crate::widgets::{initial, label, paragraph, person_color};
+
+/// Shortest pause between frames: some GIFs say 0.
+const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
+/// How often a paused animation checks whether to move again.
+const PAUSED_CHECK: Duration = Duration::from_millis(500);
+
+/// Whose face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Who {
+    Me,
+    Peer(PeerId),
+}
+
+impl From<Option<PeerId>> for Who {
+    fn from(peer: Option<PeerId>) -> Self {
+        peer.map_or(Self::Me, Self::Peer)
+    }
+}
+
+#[derive(Default)]
+struct Face {
+    name: String,
+    bio: String,
+    color: Option<u32>,
+    avatar: Option<gdk::Paintable>,
+    banner: Option<gdk::Paintable>,
+    /// The bytes the pictures came from, so the same picture is not
+    /// decoded again.
+    avatar_bytes: Option<glib::Bytes>,
+    banner_bytes: Option<glib::Bytes>,
+    /// Counts changes to what shows: profiles and decoded pictures.
+    generation: u64,
+    avatars: Vec<glib::WeakRef<gtk::Box>>,
+}
+
+thread_local! {
+    static FACES: RefCell<HashMap<Who, Face>> = RefCell::default();
+    static COLORS: RefCell<(Option<gtk::CssProvider>, HashSet<u32>)> = RefCell::default();
+}
+
+fn with_face<R>(who: Who, f: impl FnOnce(&mut Face) -> R) -> R {
+    FACES.with_borrow_mut(|faces| f(faces.entry(who).or_default()))
+}
+
+// -------------------------------------------------------------- avatar ----
+
+/// A round avatar: the picture of `who`'s profile, or the initial of
+/// `name` in their colour. Follows later changes of either.
+pub(crate) fn avatar(who: Who, name: &str, size: i32) -> gtk::Box {
+    let initial = gtk::Label::builder()
+        .label(initial(name))
+        .hexpand(true)
+        .vexpand(true)
+        .build();
+    let picture = Cover::new(size, size);
+    picture.set_visible(false);
+    let root = gtk::Box::builder()
+        .width_request(size)
+        .height_request(size)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .overflow(gtk::Overflow::Hidden)
+        .css_classes(["harmony-avatar"])
+        .build();
+    if let Who::Peer(peer) = who {
+        root.add_css_class(&person_color(peer));
+    }
+    root.append(&initial);
+    root.append(&picture);
+    let image = with_face(who, |face| {
+        if face.name.is_empty() {
+            face.name = name.to_owned();
+        }
+        face.avatars.retain(|w| w.upgrade().is_some());
+        face.avatars.push(root.downgrade());
+        face.avatar.clone()
+    });
+    show_avatar(&root, None, image.as_ref());
+    root
+}
+
+/// Puts the initial of `name` (when given) and the picture in `root`.
+fn show_avatar(root: &gtk::Box, name: Option<&str>, image: Option<&gdk::Paintable>) {
+    let Some(initial) = root.first_child().and_downcast::<gtk::Label>() else {
+        return;
+    };
+    let Some(picture) = root.last_child().and_downcast::<Cover>() else {
+        return;
+    };
+    if let Some(name) = name {
+        initial.set_label(&self::initial(name));
+    }
+    picture.set_paintable(image.cloned());
+    picture.set_visible(image.is_some());
+    initial.set_visible(image.is_none());
+}
+
+fn refresh(who: Who) {
+    let (name, image, avatars) = with_face(who, |face| {
+        face.avatars.retain(|w| w.upgrade().is_some());
+        (
+            face.name.clone(),
+            face.avatar.clone(),
+            face.avatars
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .collect::<Vec<_>>(),
+        )
+    });
+    for root in avatars {
+        show_avatar(&root, Some(&name), image.as_ref());
+    }
+}
+
+/// `who` is now called `name`.
+pub(crate) fn set_name(who: Who, name: &str) {
+    let changed = with_face(who, |face| {
+        let changed = face.name != name;
+        face.name = name.to_owned();
+        changed
+    });
+    if changed {
+        refresh(who);
+    }
+}
+
+/// `who`'s profile: text now, pictures once decoded.
+pub(crate) fn set_profile(who: Who, profile: &Profile) {
+    let (decode_avatar, decode_banner) = with_face(who, |face| {
+        face.generation += 1;
+        face.bio = profile.bio.clone();
+        face.color = profile.color;
+        let decode_avatar = face.avatar_bytes != profile.avatar;
+        let decode_banner = face.banner_bytes != profile.banner;
+        if decode_avatar {
+            face.avatar_bytes = profile.avatar.clone();
+            if profile.avatar.is_none() {
+                face.avatar = None;
+            }
+        }
+        if decode_banner {
+            face.banner_bytes = profile.banner.clone();
+            if profile.banner.is_none() {
+                face.banner = None;
+            }
+        }
+        (decode_avatar, decode_banner)
+    });
+    refresh(who);
+    let parts = [
+        (ProfilePart::Avatar, decode_avatar, profile.avatar.clone()),
+        (ProfilePart::Banner, decode_banner, profile.banner.clone()),
+    ];
+    for (part, decode, bytes) in parts {
+        let Some(bytes) = bytes.filter(|_| decode) else {
+            continue;
+        };
+        glib::spawn_future_local(async move {
+            let image = picture(part, bytes.clone()).await;
+            let current = with_face(who, |face| {
+                // Dropped if the profile changed that picture meanwhile.
+                let wanted = match part {
+                    ProfilePart::Avatar => &face.avatar_bytes,
+                    ProfilePart::Banner => &face.banner_bytes,
+                };
+                if wanted.as_ref() != Some(&bytes) {
+                    return false;
+                }
+                match part {
+                    ProfilePart::Avatar => face.avatar = image,
+                    ProfilePart::Banner => face.banner = image,
+                }
+                face.generation += 1;
+                true
+            });
+            if current && part == ProfilePart::Avatar {
+                refresh(who);
+            }
+        });
+    }
+}
+
+/// Changes whenever what `who`'s card shows changes.
+pub(crate) fn generation(who: Who) -> u64 {
+    with_face(who, |face| face.generation)
+}
+
+/// `peer` left the room.
+pub(crate) fn forget(peer: PeerId) {
+    FACES.with_borrow_mut(|faces| faces.remove(&Who::Peer(peer)));
+}
+
+/// Out of the room: only our own face stays.
+pub(crate) fn forget_everyone() {
+    FACES.with_borrow_mut(|faces| faces.retain(|who, _| *who == Who::Me));
+}
+
+// ------------------------------------------------------------- picture ----
+
+/// Decodes a picture of a profile; `None` if it cannot be shown.
+pub(crate) async fn picture(part: ProfilePart, bytes: glib::Bytes) -> Option<gdk::Paintable> {
+    let animated = match check_profile_image(part, &bytes) {
+        Ok(info) => info.animated,
+        Err(err) => {
+            tracing::info!(?part, "profile picture not shown: {err}");
+            return None;
+        }
+    };
+    if animated {
+        let stream = gio::MemoryInputStream::from_bytes(&bytes);
+        match gdk_pixbuf::PixbufAnimation::from_stream_future(&stream).await {
+            Ok(animation) => Some(Animated::new(&animation).upcast()),
+            Err(err) => {
+                tracing::info!(?part, "animation not shown: {err}");
+                None
+            }
+        }
+    } else {
+        match gio::spawn_blocking(move || gdk::Texture::from_bytes(&bytes)).await {
+            Ok(Ok(texture)) => Some(texture.upcast()),
+            Ok(Err(err)) => {
+                tracing::info!(?part, "picture not shown: {err}");
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+mod imp {
+    use std::cell::{Cell, RefCell};
+
+    use gtk::gdk::prelude::*;
+    use gtk::gdk::subclass::prelude::*;
+    use gtk::{gdk, gdk_pixbuf, glib};
+
+    #[derive(Default)]
+    pub struct Animated {
+        pub(super) iter: RefCell<Option<gdk_pixbuf::PixbufAnimationIter>>,
+        pub(super) frame: RefCell<Option<gdk::Texture>>,
+        pub(super) size: Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Animated {
+        const NAME: &'static str = "HarmonyAnimated";
+        type Type = super::Animated;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for Animated {}
+
+    impl PaintableImpl for Animated {
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if let Some(frame) = self.frame.borrow().as_ref() {
+                frame.snapshot(snapshot, width, height);
+            }
+        }
+
+        fn intrinsic_width(&self) -> i32 {
+            self.size.get().0
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            self.size.get().1
+        }
+
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::STATIC_SIZE
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A GIF that moves: one paintable shared by every place it shows, each
+    /// frame made when its time comes (never all of them in memory).
+    pub struct Animated(ObjectSubclass<imp::Animated>) @implements gdk::Paintable;
+}
+
+impl Animated {
+    fn new(animation: &gdk_pixbuf::PixbufAnimation) -> Self {
+        let this: Self = glib::Object::new();
+        let imp = this.imp();
+        let iter = animation.iter(Some(SystemTime::now()));
+        imp.size.set((animation.width(), animation.height()));
+        imp.frame.replace(Some(texture(&iter.pixbuf())));
+        let delay = iter.delay_time();
+        imp.iter.replace(Some(iter));
+        if let Some(delay) = delay {
+            this.tick_after(delay);
+        }
+        this
+    }
+
+    fn tick_after(&self, delay: Duration) {
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(delay.max(MIN_FRAME_DELAY), move || {
+            if let Some(this) = weak.upgrade() {
+                this.tick();
+            }
+        });
+    }
+
+    fn tick(&self) {
+        if !any_window_active() {
+            self.tick_after(PAUSED_CHECK);
+            return;
+        }
+        let imp = self.imp();
+        let next = {
+            let iter = imp.iter.borrow();
+            let Some(iter) = iter.as_ref() else { return };
+            if iter.advance(SystemTime::now()) {
+                imp.frame.replace(Some(texture(&iter.pixbuf())));
+                self.invalidate_contents();
+            }
+            iter.delay_time()
+        };
+        // No delay: the animation ended on its last frame.
+        if let Some(delay) = next {
+            self.tick_after(delay);
+        }
+    }
+}
+
+fn any_window_active() -> bool {
+    gtk::Window::list_toplevels()
+        .iter()
+        .filter_map(|w| w.downcast_ref::<gtk::Window>())
+        .any(|w| w.is_active())
+}
+
+fn texture(pixbuf: &gdk_pixbuf::Pixbuf) -> gdk::Texture {
+    let format = if pixbuf.has_alpha() {
+        gdk::MemoryFormat::R8g8b8a8
+    } else {
+        gdk::MemoryFormat::R8g8b8
+    };
+    gdk::MemoryTexture::new(
+        pixbuf.width(),
+        pixbuf.height(),
+        format,
+        &pixbuf.read_pixel_bytes(),
+        usize::try_from(pixbuf.rowstride()).unwrap_or_default(),
+    )
+    .upcast()
+}
+
+// --------------------------------------------------------------- cover ----
+
+mod cover_imp {
+    use std::cell::{Cell, RefCell};
+
+    use gtk::prelude::*;
+    use gtk::subclass::prelude::*;
+    use gtk::{gdk, glib, graphene};
+
+    #[derive(Default)]
+    pub struct Cover {
+        pub(super) paintable: RefCell<Option<gdk::Paintable>>,
+        pub(super) changed: RefCell<Option<glib::SignalHandlerId>>,
+        pub(super) size: Cell<(i32, i32)>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Cover {
+        const NAME: &'static str = "HarmonyCover";
+        type Type = super::Cover;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Cover {
+        fn dispose(&self) {
+            self.obj().set_paintable(None);
+        }
+    }
+
+    impl WidgetImpl for Cover {
+        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let (w, h) = self.size.get();
+            let size = match orientation {
+                gtk::Orientation::Horizontal => w,
+                _ => h,
+            };
+            (size, size, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let Some(paintable) = self.paintable.borrow().clone() else {
+                return;
+            };
+            let widget = self.obj();
+            let (w, h) = (f64::from(widget.width()), f64::from(widget.height()));
+            let iw = f64::from(paintable.intrinsic_width().max(1));
+            let ih = f64::from(paintable.intrinsic_height().max(1));
+            // Fills the whole area; what sticks out is cut.
+            let scale = (w / iw).max(h / ih);
+            let (dw, dh) = (iw * scale, ih * scale);
+            snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(
+                ((w - dw) / 2.0) as f32,
+                ((h - dh) / 2.0) as f32,
+            ));
+            paintable.snapshot(snapshot, dw, dh);
+            snapshot.restore();
+            snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A picture of a fixed size, filled edge to edge (the middle of the
+    /// picture shows); follows a paintable that moves.
+    pub struct Cover(ObjectSubclass<cover_imp::Cover>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Cover {
+    fn new(width: i32, height: i32) -> Self {
+        let this: Self = glib::Object::new();
+        this.imp().size.set((width, height));
+        this
+    }
+
+    fn set_paintable(&self, paintable: Option<gdk::Paintable>) {
+        let imp = self.imp();
+        if let (Some(old), Some(handler)) = (imp.paintable.take(), imp.changed.take()) {
+            old.disconnect(handler);
+        }
+        if let Some(paintable) = &paintable {
+            let weak = self.downgrade();
+            let handler = paintable.connect_invalidate_contents(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.queue_draw();
+                }
+            });
+            imp.changed.replace(Some(handler));
+        }
+        imp.paintable.replace(paintable);
+        self.queue_draw();
+    }
+}
+
+// ---------------------------------------------------------------- card ----
+
+/// The CSS class that tints a card with `color`, made the first time.
+fn color_class(color: u32) -> String {
+    let class = format!("harmony-tint-{color:06x}");
+    COLORS.with_borrow_mut(|(provider, known)| {
+        if !known.insert(color) {
+            return;
+        }
+        let rules: String = known
+            .iter()
+            .map(|c| {
+                format!(
+                    ".harmony-tint-{c:06x}.harmony-profile-card {{ \
+                       background-image: linear-gradient(to bottom, alpha(#{c:06x}, 0.38), alpha(#{c:06x}, 0.10)); \
+                       border-color: alpha(#{c:06x}, 0.6); }}\n\
+                     .harmony-tint-{c:06x} .harmony-profile-banner {{ background-color: #{c:06x}; }}\n"
+                )
+            })
+            .collect();
+        let provider = provider.get_or_insert_with(|| {
+            let provider = gtk::CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            provider
+        });
+        provider.load_from_string(&rules);
+    });
+    class
+}
+
+/// The profile card of `who`: banner, picture, name and text, as known now.
+pub(crate) fn card(who: Who) -> gtk::Box {
+    let (name, bio, color, banner) = with_face(who, |face| {
+        (
+            face.name.clone(),
+            face.bio.clone(),
+            face.color,
+            face.banner.clone(),
+        )
+    });
+    let card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .width_request(300)
+        .overflow(gtk::Overflow::Hidden)
+        .css_classes(["harmony-profile-card"])
+        .build();
+    if let Some(color) = color {
+        card.add_css_class(&color_class(color));
+    }
+    let banner_view = Cover::new(300, 110);
+    banner_view.set_paintable(banner);
+    banner_view.add_css_class("harmony-profile-banner");
+    let spacer = gtk::Box::builder().height_request(44).build();
+    let top = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    top.append(&banner_view);
+    top.append(&spacer);
+    let overlay = gtk::Overlay::builder().child(&top).build();
+    let picture = avatar(who, &name, 84);
+    picture.add_css_class("harmony-profile-avatar");
+    picture.set_halign(gtk::Align::Start);
+    picture.set_valign(gtk::Align::End);
+    picture.set_margin_start(16);
+    overlay.add_overlay(&picture);
+    card.append(&overlay);
+
+    let texts = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(10)
+        .margin_bottom(16)
+        .build();
+    texts.append(&label(&name, &["title-3"]));
+    if who == Who::Me {
+        texts.append(&label("Você", &["harmony-muted", "harmony-small"]));
+    }
+    if !bio.is_empty() {
+        texts.append(&paragraph(&bio, &["harmony-profile-bio"]));
+    }
+    card.append(&texts);
+    card
+}
+
+/// A click on `widget` opens `who`'s card beside it (and is not passed on:
+/// the row around it may have a click of its own). Our own card has a
+/// button that opens the profile editor.
+pub(crate) fn opens_card(widget: &impl IsA<gtk::Widget>, who: Who) {
+    widget.set_cursor_from_name(Some("pointer"));
+    widget.set_tooltip_text(Some("Ver o perfil"));
+    let click = gtk::GestureClick::new();
+    click.connect_pressed(|gesture, _, _, _| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+    });
+    click.connect_released(move |gesture, _, _, _| {
+        let Some(anchor) = gesture.widget() else {
+            return;
+        };
+        let content = card(who);
+        let popover = gtk::Popover::builder()
+            .child(&content)
+            .css_classes(["harmony-profile-popover"])
+            .build();
+        popover.set_parent(&anchor);
+        // Our own card edits the profile, in the room too.
+        if who == Who::Me {
+            let edit = gtk::Button::builder()
+                .label("Editar perfil")
+                .margin_start(16)
+                .margin_end(16)
+                .margin_bottom(16)
+                .build();
+            edit.connect_clicked({
+                let popover = popover.downgrade();
+                let anchor = anchor.clone();
+                move |_| {
+                    if let Some(popover) = popover.upgrade() {
+                        popover.popdown();
+                    }
+                    crate::profile::editor(&anchor);
+                }
+            });
+            content.append(&edit);
+        }
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            // Unparented after the closing is done.
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
+    });
+    widget.add_controller(click);
+}

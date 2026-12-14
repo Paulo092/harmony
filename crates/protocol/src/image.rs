@@ -55,6 +55,56 @@ pub fn image_info(bytes: &[u8]) -> Option<ImageInfo> {
     })
 }
 
+/// How many frames a GIF has, walking its blocks; `None` if it is not a
+/// GIF or is cut short inside a block.
+pub fn gif_frames(b: &[u8]) -> Option<u32> {
+    if !(b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let mut at = 13 + color_table(*b.get(10)?);
+    let mut frames = 0u32;
+    loop {
+        // Some GIFs end without their trailer: what came is still shown.
+        let Some(&block) = b.get(at) else {
+            return (frames > 0).then_some(frames);
+        };
+        match block {
+            // Trailer.
+            0x3b => return Some(frames),
+            // Extension: label, then sub-blocks.
+            0x21 => at = skip_sub_blocks(b, at + 2)?,
+            // Image: descriptor (10), local colour table, LZW code size (1),
+            // then sub-blocks.
+            0x2c => {
+                at += 10 + color_table(*b.get(at + 9)?) + 1;
+                at = skip_sub_blocks(b, at)?;
+                frames += 1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Bytes of the colour table a GIF's flags byte announces.
+fn color_table(flags: u8) -> usize {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 7) + 1)
+    }
+}
+
+/// Where the sub-blocks starting at `at` end (after their empty one).
+fn skip_sub_blocks(b: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*b.get(at)?);
+        at += 1 + len;
+        if len == 0 {
+            return Some(at);
+        }
+    }
+}
+
 fn be16(b: &[u8], at: usize) -> Option<u32> {
     let s = b.get(at..at + 2)?;
     Some(u32::from(u16::from_be_bytes([s[0], s[1]])))

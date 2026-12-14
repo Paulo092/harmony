@@ -12,8 +12,9 @@ use harmony_media::voice::Speaker;
 use harmony_protocol::PeerId;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::faces::{self, Who};
 use crate::sounds::{self, Sound};
-use crate::widgets::{avatar, label, live_badge, section};
+use crate::widgets::{label, live_badge, section};
 use crate::window::{row, set_margins};
 
 const MIC_ICON: &str = "audio-input-microphone-symbolic";
@@ -32,7 +33,7 @@ pub enum Link {
 #[derive(Clone)]
 struct Line {
     content: gtk::Box,
-    avatar: gtk::Label,
+    avatar: gtk::Box,
     name: gtk::Label,
     status: gtk::Label,
     live: gtk::Label,
@@ -41,7 +42,10 @@ struct Line {
 
 impl Line {
     fn new(name: &str, peer: Option<PeerId>) -> Self {
-        let avatar = avatar(name, peer, 28);
+        let who = Who::from(peer);
+        faces::set_name(who, name);
+        let avatar = faces::avatar(who, name, 28);
+        faces::opens_card(&avatar, who);
         let name = label(name, &[]);
         let status = label("", &["harmony-muted", "harmony-small"]);
         status.set_visible(false);
@@ -99,7 +103,7 @@ struct Person {
 #[derive(Clone)]
 struct OwnView {
     line: Line,
-    avatar: gtk::Label,
+    avatar: gtk::Box,
     status: gtk::Label,
     has_mic: bool,
 }
@@ -157,7 +161,8 @@ impl VoicePanel {
         people.append(&title);
         people.append(&me.content);
 
-        let own_avatar = avatar(own_name, None, 32);
+        let own_avatar = faces::avatar(Who::Me, own_name, 32);
+        faces::opens_card(&own_avatar, Who::Me);
         let own_status = label("", &["harmony-muted", "harmony-small"]);
         let texts = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -223,7 +228,7 @@ impl VoicePanel {
     pub fn add(&self, peer: PeerId, name: &str) {
         if let Some(person) = self.rows.borrow().get(&peer) {
             person.line.name.set_label(name);
-            person.line.avatar.set_label(&crate::widgets::initial(name));
+            faces::set_name(Who::Peer(peer), name);
             person
                 .volume
                 .set_tooltip_text(Some(&format!("Volume da voz de {name}")));

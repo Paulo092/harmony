@@ -23,7 +23,8 @@ use harmony_protocol::{MAX_FILE_BYTES, MAX_TEXT_CHARS, PeerId, image_info};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clip_view::{self, Player};
-use crate::widgets::{avatar, icon_button, label, paragraph, person_color, text_button};
+use crate::faces::{self, Who};
+use crate::widgets::{icon_button, label, paragraph, person_color, text_button};
 use crate::window::{row, set_margins};
 
 const AVATAR: i32 = 40;
@@ -409,8 +410,10 @@ impl Inner {
             .hexpand(true)
             .build();
         texts.append(&header);
-        let picture = avatar(&name, author, AVATAR);
+        let picture = faces::avatar(Who::from(author), &name, AVATAR);
         picture.set_valign(gtk::Align::Start);
+        faces::opens_card(&picture, Who::from(author));
+        faces::opens_card(&name_label, Who::from(author));
         let block = row(14);
         block.append(&picture);
         block.append(&texts);

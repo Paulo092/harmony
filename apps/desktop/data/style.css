@@ -220,3 +220,18 @@ button.harmony-play {
 }
 button.harmony-play:hover { background-color: #ff8a33; }
 .harmony-poster-info { padding: 6px 10px; }
+
+/* Profiles */
+popover.harmony-profile-popover > contents { padding: 0; border-radius: 12px; }
+.harmony-profile-card {
+  background-color: #1e1f24;
+  border: 1px solid #2b2d33;
+  border-radius: 12px;
+}
+.harmony-profile-banner { background-color: #2b2d33; }
+.harmony-avatar.harmony-profile-avatar { box-shadow: 0 0 0 5px #1e1f24; }
+.harmony-profile-avatar label { font-size: 32px; }
+.harmony-profile-bio { color: #d6d7dc; }
+.harmony-profile-preview { margin: 6px 0 18px 0; }
+textview.harmony-bio-field, textview.harmony-bio-field text { background-color: transparent; }
+.harmony-bio-box { background-color: #24252b; border-radius: 8px; padding: 10px 12px; }

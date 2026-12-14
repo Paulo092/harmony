@@ -140,7 +140,7 @@ pub fn print_events(
                 RoomEvent::SignalingLost => {
                     println!("O servidor da sala sumiu: quem está conectado continua.");
                 }
-                RoomEvent::PeerInterrupted { .. } => {}
+                RoomEvent::PeerInterrupted { .. } | RoomEvent::Profile { .. } => {}
                 RoomEvent::Voice(event) => tracing::info!(?event, "voice"),
                 RoomEvent::Chat(event) => {
                     if let Some(line) = chat_line(&event, &names) {

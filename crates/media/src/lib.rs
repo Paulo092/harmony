@@ -10,6 +10,7 @@ pub mod ice;
 pub mod mesh;
 pub mod music;
 mod peer;
+pub mod profile;
 pub mod receiver;
 pub mod sender;
 pub mod session;
