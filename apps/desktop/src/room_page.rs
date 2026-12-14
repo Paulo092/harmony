@@ -121,6 +121,9 @@ struct Room {
     /// Between `Reconnecting` and the next `Joined`: people leaving and
     /// coming back then is our own reconnection, not worth a sound.
     reconnecting: Cell<bool>,
+    /// With a microphone and no echo cancellation: advise headphones, once,
+    /// on entering.
+    advise_headphones: Cell<bool>,
 }
 
 pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
@@ -457,6 +460,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         live_audio: RefCell::default(),
         watchers: RefCell::default(),
         reconnecting: Cell::new(false),
+        advise_headphones: Cell::new(has_mic && !harmony_media::voice::echo_cancellation()),
     });
     room.refresh_people();
 
@@ -605,6 +609,13 @@ impl Room {
                     self.chat.focus_entry();
                     Sound::YouJoined
                 });
+                if self.advise_headphones.replace(false) {
+                    self.ui.toast_for(
+                        "Use fone de ouvido: neste computador não há cancelamento de eco, \
+                         e com alto-falante os outros ouvem a própria voz de volta.",
+                        12,
+                    );
+                }
                 self.me.set(Some(me));
                 self.host.set(Some(host));
                 self.share_button.set_sensitive(true);

@@ -42,6 +42,14 @@ const SPEAKING_DB: f64 = -45.0;
 /// Quiet `level` intervals (100 ms each) before "stopped speaking".
 const QUIET_INTERVALS: u32 = 4;
 
+/// Whether the microphone gets echo cancellation (and noise suppression,
+/// gain control): the `webrtcdsp` plugin, which some distributions lack
+/// (Ubuntu 24.04, and so the AppImage). Without it voice still works.
+pub fn echo_cancellation() -> bool {
+    gst::ElementFactory::find("webrtcdsp").is_some()
+        && gst::ElementFactory::find("webrtcechoprobe").is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Microphone {
     /// Listen only.

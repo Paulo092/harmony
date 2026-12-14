@@ -145,9 +145,15 @@ impl Ui {
     }
 
     pub(crate) fn toast(&self, text: &str) {
+        self.toast_for(text, 5);
+    }
+
+    /// A toast that stays `seconds` (0: until closed), for longer advice.
+    pub(crate) fn toast_for(&self, text: &str, seconds: u32) {
         // Toasts may carry people's names: never as markup.
         let toast = adw::Toast::new(text);
         toast.set_use_markup(false);
+        toast.set_timeout(seconds);
         self.toasts.add_toast(toast);
     }
 
