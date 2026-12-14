@@ -1,0 +1,301 @@
+//! What the app remembers between runs, in
+//! `$XDG_CONFIG_HOME/harmony/settings.ini` (a GLib key file), and the
+//! "Sons" menu that changes the sound settings.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use adw::prelude::*;
+use gtk::glib;
+
+use crate::sounds::{self, Sound};
+use crate::widgets::{label, section};
+
+const GROUP: &str = "sound";
+/// Written this long after the last change: a slider changes many times a
+/// second while dragged.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// The interface sample plays this long after the slider stops.
+const SAMPLE_DELAY: Duration = Duration::from_millis(300);
+
+/// Volumes from 0.0 to 1.0, as the sliders show them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SoundSettings {
+    /// The home page's music plays.
+    pub(crate) music_on: bool,
+    pub(crate) music: f64,
+    /// Someone joined, a message, mic on…
+    pub(crate) interface: f64,
+    /// The chat's videos.
+    pub(crate) videos: f64,
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self {
+            music_on: true,
+            music: 1.0,
+            interface: 1.0,
+            videos: 1.0,
+        }
+    }
+}
+
+/// A slider position as a volume for GStreamer: cubic, like the desktop's
+/// own volume controls, so half the slider sounds about half as loud
+/// (linear, the lower half of the slider was almost all of the range).
+pub(crate) fn gain(slider: f64) -> f64 {
+    slider.clamp(0.0, 1.0).powi(3)
+}
+
+type Watcher = Box<dyn Fn(&SoundSettings) -> bool>;
+
+thread_local! {
+    static SOUND: RefCell<Option<SoundSettings>> = const { RefCell::new(None) };
+    static WATCHERS: RefCell<Vec<Watcher>> = const { RefCell::new(Vec::new()) };
+    static SAVE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+}
+
+/// The sound settings (read from disk the first time).
+pub(crate) fn sound() -> SoundSettings {
+    SOUND.with_borrow_mut(|sound| *sound.get_or_insert_with(load))
+}
+
+/// Applies `new` everywhere it matters now, and keeps it.
+pub(crate) fn set_sound(new: SoundSettings) {
+    if sound() == new {
+        return;
+    }
+    SOUND.with_borrow_mut(|sound| *sound = Some(new));
+    // Taken out while they run: a watcher may watch again.
+    let watchers = WATCHERS.with_borrow_mut(std::mem::take);
+    let kept: Vec<Watcher> = watchers.into_iter().filter(|w| w(&new)).collect();
+    WATCHERS.with_borrow_mut(|w| {
+        let added = std::mem::take(w);
+        *w = kept;
+        w.extend(added);
+    });
+    schedule_save();
+}
+
+/// Calls `watcher` on every change while it returns `true`.
+pub(crate) fn watch_sound(watcher: impl Fn(&SoundSettings) -> bool + 'static) {
+    WATCHERS.with_borrow_mut(|w| w.push(Box::new(watcher)));
+}
+
+fn file() -> Option<PathBuf> {
+    let dir = glib::user_config_dir();
+    (!dir.as_os_str().is_empty()).then(|| dir.join("harmony"))
+}
+
+fn load() -> SoundSettings {
+    let mut sound = SoundSettings::default();
+    let Some(dir) = file() else {
+        return sound;
+    };
+    let keys = glib::KeyFile::new();
+    if keys
+        .load_from_file(dir.join("settings.ini"), glib::KeyFileFlags::NONE)
+        .is_ok()
+    {
+        let volume = |key: &str, default: f64| {
+            keys.double(GROUP, key).map_or(default, |v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    default
+                }
+            })
+        };
+        sound.music_on = keys.boolean(GROUP, "music-on").unwrap_or(true);
+        sound.music = volume("music", sound.music);
+        sound.interface = volume("interface", sound.interface);
+        sound.videos = volume("videos", sound.videos);
+    }
+    // Up to 0.6.2 the music's on/off was a file of its own.
+    let old = dir.join("home-music-off");
+    if old.exists() {
+        sound.music_on = false;
+        if save(&sound).is_ok() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    sound
+}
+
+fn schedule_save() {
+    SAVE.with_borrow_mut(|pending| {
+        if let Some(id) = pending.take() {
+            id.remove();
+        }
+        *pending = Some(glib::timeout_add_local_once(SAVE_DELAY, || {
+            SAVE.with_borrow_mut(|pending| pending.take());
+            if let Err(err) = save(&sound()) {
+                tracing::warn!("cannot keep the sound settings: {err}");
+            }
+        }));
+    });
+}
+
+fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
+    let Some(dir) = file() else {
+        return Ok(());
+    };
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        return Err(glib::Error::new(glib::FileError::Failed, &err.to_string()));
+    }
+    let keys = glib::KeyFile::new();
+    let path = dir.join("settings.ini");
+    // Keep whatever else is in the file.
+    let _ = keys.load_from_file(&path, glib::KeyFileFlags::KEEP_COMMENTS);
+    keys.set_boolean(GROUP, "music-on", sound.music_on);
+    keys.set_double(GROUP, "music", sound.music);
+    keys.set_double(GROUP, "interface", sound.interface);
+    keys.set_double(GROUP, "videos", sound.videos);
+    keys.save_to_file(&path)
+}
+
+// --------------------------------------------------------------- menu ----
+
+/// "Sons", for the header bars: the home page's music (on/off and volume),
+/// the interface sounds and the chat's videos. Changes apply at once.
+pub(crate) fn sound_button() -> gtk::MenuButton {
+    let current = sound();
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .width_request(300)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+
+    let music_on = gtk::Switch::builder()
+        .active(current.music_on)
+        .valign(gtk::Align::Center)
+        .tooltip_text("Tocar a música na tela inicial")
+        .build();
+    let music = slider(current.music);
+    music.set_sensitive(current.music_on);
+    let music_title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let music_label = label("Música da tela inicial", &[]);
+    music_label.set_hexpand(true);
+    music_title.append(&music_label);
+    music_title.append(&music_on);
+
+    let interface = slider(current.interface);
+    let videos = slider(current.videos);
+
+    content.append(&section("Sons"));
+    content.append(&music_title);
+    content.append(&music);
+    content.append(&label("Sons da interface", &[]));
+    content.append(&interface);
+    content.append(&label("Vídeos do chat", &[]));
+    content.append(&videos);
+
+    music_on.connect_active_notify({
+        let music = music.clone();
+        move |switch| {
+            let on = switch.is_active();
+            music.set_sensitive(on);
+            set_sound(SoundSettings {
+                music_on: on,
+                ..sound()
+            });
+        }
+    });
+    music.connect_value_changed(|scale| {
+        set_sound(SoundSettings {
+            music: scale.value(),
+            ..sound()
+        });
+    });
+    let sample: std::rc::Rc<Cell<Option<glib::SourceId>>> = std::rc::Rc::default();
+    interface.connect_value_changed(move |scale| {
+        set_sound(SoundSettings {
+            interface: scale.value(),
+            ..sound()
+        });
+        // A sample of the new volume, once the slider rests.
+        if let Some(id) = sample.take() {
+            id.remove();
+        }
+        let done = sample.clone();
+        sample.set(Some(glib::timeout_add_local_once(
+            SAMPLE_DELAY,
+            move || {
+                done.set(None);
+                sounds::play(Sound::Message);
+            },
+        )));
+    });
+    videos.connect_value_changed(|scale| {
+        set_sound(SoundSettings {
+            videos: scale.value(),
+            ..sound()
+        });
+    });
+
+    // The same settings may change in another window's menu.
+    let weak = (
+        music_on.downgrade(),
+        music.downgrade(),
+        interface.downgrade(),
+        videos.downgrade(),
+    );
+    watch_sound(move |s| {
+        let (Some(on), Some(music), Some(interface), Some(videos)) = (
+            weak.0.upgrade(),
+            weak.1.upgrade(),
+            weak.2.upgrade(),
+            weak.3.upgrade(),
+        ) else {
+            return false;
+        };
+        on.set_active(s.music_on);
+        for (scale, value) in [
+            (music, s.music),
+            (interface, s.interface),
+            (videos, s.videos),
+        ] {
+            if (scale.value() - value).abs() > f64::EPSILON {
+                scale.set_value(value);
+            }
+        }
+        true
+    });
+
+    let popover = gtk::Popover::builder().child(&content).build();
+    gtk::MenuButton::builder()
+        .icon_name("audio-volume-high-symbolic")
+        .tooltip_text("Sons")
+        .css_classes(["flat"])
+        .popover(&popover)
+        .build()
+}
+
+/// 0 to 100 %, without a number (the position says enough).
+fn slider(value: f64) -> gtk::Scale {
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
+    scale.set_value(value);
+    scale.set_draw_value(false);
+    scale.set_hexpand(true);
+    scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_slider_is_cubic() {
+        assert_eq!(gain(0.0), 0.0);
+        assert_eq!(gain(1.0), 1.0);
+        assert!((gain(0.5) - 0.125).abs() < 1e-9);
+        assert_eq!(gain(2.0), 1.0);
+        assert_eq!(gain(-1.0), 0.0);
+    }
+}

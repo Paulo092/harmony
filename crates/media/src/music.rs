@@ -54,6 +54,11 @@ impl Music {
         self.playbin.bus()
     }
 
+    /// 0.0 to 1.0, linear.
+    pub fn set_volume(&self, volume: f64) {
+        self.playbin.set_property("volume", volume.clamp(0.0, 1.0));
+    }
+
     pub fn play(&self) {
         let _ = self.playbin.set_state(gst::State::Playing);
     }

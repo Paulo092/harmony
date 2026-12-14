@@ -15,9 +15,10 @@ use crate::util::{make, make_with};
 /// Longer than any interface sound; the pipeline is torn down after it.
 const LONGEST: Duration = Duration::from_secs(5);
 
-/// Plays `wav` (a whole WAV file) once, without waiting for it to end.
-pub fn play(wav: &'static [u8]) -> Result<(), MediaError> {
-    let (pipeline, bus) = start(wav)?;
+/// Plays `wav` (a whole WAV file) once at `volume` (0.0 to 1.0, linear),
+/// without waiting for it to end.
+pub fn play(wav: &'static [u8], volume: f64) -> Result<(), MediaError> {
+    let (pipeline, bus) = start(wav, volume)?;
     // Wait for the end off the caller's thread (the GTK main loop), then
     // free the pipeline.
     std::thread::Builder::new()
@@ -33,7 +34,7 @@ pub fn play(wav: &'static [u8]) -> Result<(), MediaError> {
 }
 
 /// The playing pipeline and its bus.
-fn start(wav: &'static [u8]) -> Result<(gst::Pipeline, gst::Bus), MediaError> {
+fn start(wav: &'static [u8], volume: f64) -> Result<(gst::Pipeline, gst::Bus), MediaError> {
     let pipeline = gst::Pipeline::with_name("harmony-sound");
     let src = make_with("appsrc", &[("format", "bytes")])?;
     src.set_property("caps", gst::Caps::builder("audio/x-wav").build());
@@ -53,11 +54,14 @@ fn start(wav: &'static [u8]) -> Result<(gst::Pipeline, gst::Bus), MediaError> {
     if let Ok(target) = std::env::var("HARMONY_VOICE_OUTPUT") {
         sink.set_property("target-object", target);
     }
+    let gain = make("volume")?;
+    gain.set_property("volume", volume.clamp(0.0, 1.0));
     let elements = [
         src.clone(),
         make("wavparse")?,
         make("audioconvert")?,
         make("audioresample")?,
+        gain,
         sink,
     ];
     pipeline.add_many(&elements)?;
@@ -117,7 +121,7 @@ mod tests {
     #[ignore = "needs PipeWire; set HARMONY_VOICE_OUTPUT to a null sink"]
     fn plays_to_the_end() {
         gst::init().expect("GStreamer");
-        let (pipeline, bus) = start(silence()).expect("pipeline");
+        let (pipeline, bus) = start(silence(), 1.0).expect("pipeline");
         let ended = wait(&bus);
         let _ = pipeline.set_state(gst::State::Null);
         assert_eq!(ended, Ok(()));

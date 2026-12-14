@@ -345,7 +345,7 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
 
     let music = HomeMusic::new();
     let header = adw::HeaderBar::builder().show_title(false).build();
-    header.pack_end(&music_button(&music));
+    header.pack_end(&crate::settings::sound_button());
     header.pack_end(&ui.log_button());
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -373,34 +373,6 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         music.set_showing(false);
     });
     page
-}
-
-/// Turns the home page's music off or on.
-fn music_button(music: &Rc<HomeMusic>) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.add_css_class("flat");
-    let show = |button: &gtk::Button, muted: bool| {
-        button.set_icon_name(if muted {
-            "audio-volume-muted-symbolic"
-        } else {
-            "audio-volume-high-symbolic"
-        });
-        button.set_tooltip_text(Some(if muted {
-            "Tocar a música"
-        } else {
-            "Desligar a música"
-        }));
-    };
-    show(&button, music.muted());
-    button.connect_clicked({
-        let music = music.clone();
-        move |button| {
-            let muted = !music.muted();
-            music.set_muted(muted);
-            show(button, muted);
-        }
-    });
-    button
 }
 
 /// Half of the home card: what it does, its fields, and the button at the

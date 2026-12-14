@@ -105,6 +105,11 @@ impl Clip {
     pub fn set_muted(&self, muted: bool) {
         self.playbin.set_property("mute", muted);
     }
+
+    /// 0.0 to 1.0, linear.
+    pub fn set_volume(&self, volume: f64) {
+        self.playbin.set_property("volume", volume.clamp(0.0, 1.0));
+    }
 }
 
 impl Drop for Clip {

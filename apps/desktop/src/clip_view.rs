@@ -41,6 +41,8 @@ impl Player {
             "Não deu para tocar este vídeo.".to_owned()
         })?;
         let bus = clip.bus().ok_or("Não deu para tocar este vídeo.")?;
+        // The volume set in "Sons", now and when it changes.
+        clip.set_volume(crate::settings::gain(crate::settings::sound().videos));
         let player = Rc::new(Self {
             clip,
             paintable,
@@ -61,6 +63,14 @@ impl Player {
                 "Não deu para tocar este vídeo.".to_owned()
             })?;
         *player.bus_watch.borrow_mut() = Some(watch);
+        let weak = Rc::downgrade(&player);
+        crate::settings::watch_sound(move |sound| {
+            let Some(player) = weak.upgrade() else {
+                return false;
+            };
+            player.clip.set_volume(crate::settings::gain(sound.videos));
+            true
+        });
         Ok(player)
     }
 

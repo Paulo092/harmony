@@ -5,7 +5,6 @@
 //! `data/music/`).
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use gtk::glib;
@@ -49,7 +48,8 @@ impl Sound {
 
 /// Plays `sound`; a failure (no `wavparse`, no PipeWire) only logs.
 pub(crate) fn play(sound: Sound) {
-    if let Err(err) = harmony_media::sound::play(sound.wav()) {
+    let volume = crate::settings::gain(crate::settings::sound().interface);
+    if let Err(err) = harmony_media::sound::play(sound.wav(), volume) {
         tracing::warn!(?sound, "cannot play an interface sound: {err}");
     }
 }
@@ -57,53 +57,39 @@ pub(crate) fn play(sound: Sound) {
 /// The home page's music: Opus in WebM, so it needs only the plugins the
 /// chat's videos already use.
 const HOME_MUSIC: &[u8] = include_bytes!("../data/music/home.webm");
-/// In the background: well under the interface sounds.
+/// At full slider: in the background, well under the interface sounds.
 const MUSIC_VOLUME: f64 = 0.3;
 
-/// Music in a loop while the home page shows, unless turned off (the
-/// choice is kept between runs). Paused, not restarted, while away.
+/// Music in a loop while the home page shows, unless turned off in "Sons"
+/// ([`crate::settings`]). Paused, not restarted, while away.
 pub(crate) struct HomeMusic {
     music: RefCell<Option<Music>>,
     watch: RefCell<Option<gst::bus::BusWatchGuard>>,
     showing: Cell<bool>,
-    muted: Cell<bool>,
     /// It failed once (no decoder, no sound server): not tried again.
     broken: Cell<bool>,
 }
 
 impl HomeMusic {
     pub(crate) fn new() -> Rc<Self> {
-        Rc::new(Self {
+        let music = Rc::new(Self {
             music: RefCell::default(),
             watch: RefCell::default(),
             showing: Cell::new(false),
-            muted: Cell::new(muted_file().is_some_and(|f| f.exists())),
             broken: Cell::new(false),
-        })
-    }
-
-    pub(crate) fn muted(&self) -> bool {
-        self.muted.get()
-    }
-
-    pub(crate) fn set_muted(self: &Rc<Self>, muted: bool) {
-        self.muted.set(muted);
-        if let Some(file) = muted_file() {
-            let saved = if muted {
-                file.parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::write(&file, b""))
-            } else {
-                match std::fs::remove_file(&file) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                }
+        });
+        let weak = Rc::downgrade(&music);
+        crate::settings::watch_sound(move |_| {
+            let Some(music) = weak.upgrade() else {
+                return false;
             };
-            if let Err(err) = saved {
-                tracing::warn!("cannot keep the music choice: {err}");
+            if let Some(playing) = music.music.borrow().as_ref() {
+                playing.set_volume(volume());
             }
-        }
-        self.update();
+            music.update();
+            true
+        });
+        music
     }
 
     /// The home page shows (`true`) or is gone (`false`).
@@ -113,7 +99,7 @@ impl HomeMusic {
     }
 
     fn update(self: &Rc<Self>) {
-        if self.showing.get() && !self.muted.get() {
+        if self.showing.get() && crate::settings::sound().music_on {
             self.start();
         } else if let Some(music) = self.music.borrow().as_ref() {
             music.pause();
@@ -140,7 +126,7 @@ impl HomeMusic {
     }
 
     fn open(self: &Rc<Self>) -> anyhow::Result<Music> {
-        let music = Music::new(glib::Bytes::from_static(HOME_MUSIC), MUSIC_VOLUME)?;
+        let music = Music::new(glib::Bytes::from_static(HOME_MUSIC), volume())?;
         let bus = music
             .bus()
             .ok_or_else(|| anyhow::anyhow!("pipeline without a bus"))?;
@@ -177,8 +163,7 @@ impl HomeMusic {
     }
 }
 
-/// Exists while the music is off.
-fn muted_file() -> Option<PathBuf> {
-    let dir = glib::user_config_dir();
-    (!dir.as_os_str().is_empty()).then(|| dir.join("harmony").join("home-music-off"))
+/// The music's volume as set in "Sons".
+fn volume() -> f64 {
+    MUSIC_VOLUME * crate::settings::gain(crate::settings::sound().music)
 }

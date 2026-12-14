@@ -12,6 +12,7 @@ mod logfile;
 mod relay;
 mod room;
 mod room_page;
+mod settings;
 mod share;
 mod sounds;
 mod voice_panel;
