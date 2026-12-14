@@ -13,6 +13,8 @@ use adw::prelude::*;
 use gtk::glib::subclass::prelude::ObjectSubclassIsExt;
 use gtk::{gdk, gdk_pixbuf, gio, glib};
 use harmony_media::profile::Profile;
+use harmony_media::session::VoiceEvent;
+use harmony_media::voice::Speaker;
 use harmony_protocol::{PeerId, ProfilePart, check_profile_image};
 
 use crate::widgets::{initial, label, paragraph, person_color};
@@ -48,6 +50,10 @@ struct Face {
     banner_bytes: Option<glib::Bytes>,
     /// Counts changes to what shows: profiles and decoded pictures.
     generation: u64,
+    /// Speaking now (the avatar may move only then: "Sons").
+    speaking: bool,
+    /// Shown in the profile editor: moves whatever the setting.
+    previewing: bool,
     avatars: Vec<glib::WeakRef<gtk::Box>>,
 }
 
@@ -189,6 +195,7 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
                     ProfilePart::Banner => face.banner = image,
                 }
                 face.generation += 1;
+                play_or_hold(face);
                 true
             });
             if current && part == ProfilePart::Avatar {
@@ -196,6 +203,49 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
             }
         });
     }
+}
+
+/// Whether `who`'s animated avatar moves now.
+fn play_or_hold(face: &Face) {
+    if let Some(animated) = face
+        .avatar
+        .as_ref()
+        .and_then(|a| a.downcast_ref::<Animated>())
+    {
+        let only_speaking = crate::settings::sound().animate_when_speaking;
+        animated.set_playing(!only_speaking || face.speaking || face.previewing);
+    }
+}
+
+/// Someone started or stopped speaking.
+pub(crate) fn voice(event: &VoiceEvent) {
+    if let VoiceEvent::Speaking { who, speaking } = *event {
+        let who = match who {
+            Speaker::Me => Who::Me,
+            Speaker::Peer(peer) => Who::Peer(peer),
+        };
+        with_face(who, |face| {
+            face.speaking = speaking;
+            play_or_hold(face);
+        });
+    }
+}
+
+/// Our own avatar moves while the profile editor shows it.
+pub(crate) fn set_previewing(previewing: bool) {
+    with_face(Who::Me, |face| {
+        face.previewing = previewing;
+        play_or_hold(face);
+    });
+}
+
+/// Applies the "only while speaking" setting to everyone, now and when it
+/// changes. Once, at start.
+pub(crate) fn follow_settings() {
+    crate::settings::watch_sound(|_| {
+        FACES.with_borrow(|faces| faces.values().for_each(play_or_hold));
+        true
+    });
 }
 
 /// Changes whenever what `who`'s card shows changes.
@@ -211,6 +261,10 @@ pub(crate) fn forget(peer: PeerId) {
 /// Out of the room: only our own face stays.
 pub(crate) fn forget_everyone() {
     FACES.with_borrow_mut(|faces| faces.retain(|who, _| *who == Who::Me));
+    with_face(Who::Me, |face| {
+        face.speaking = false;
+        play_or_hold(face);
+    });
 }
 
 // ------------------------------------------------------------- picture ----
@@ -254,9 +308,14 @@ mod imp {
 
     #[derive(Default)]
     pub struct Animated {
+        pub(super) animation: RefCell<Option<gdk_pixbuf::PixbufAnimation>>,
         pub(super) iter: RefCell<Option<gdk_pixbuf::PixbufAnimationIter>>,
         pub(super) frame: RefCell<Option<gdk::Texture>>,
         pub(super) size: Cell<(i32, i32)>,
+        /// Moving (else held on its frame).
+        pub(super) playing: Cell<bool>,
+        /// The next frame's timer, while one is waiting.
+        pub(super) timer: RefCell<Option<glib::SourceId>>,
     }
 
     #[glib::object_subclass]
@@ -301,9 +360,11 @@ impl Animated {
         let imp = this.imp();
         let iter = animation.iter(Some(SystemTime::now()));
         imp.size.set((animation.width(), animation.height()));
+        imp.playing.set(true);
         imp.frame.replace(Some(texture(&iter.pixbuf())));
         let delay = iter.delay_time();
         imp.iter.replace(Some(iter));
+        imp.animation.replace(Some(animation.clone()));
         if let Some(delay) = delay {
             this.tick_after(delay);
         }
@@ -312,14 +373,44 @@ impl Animated {
 
     fn tick_after(&self, delay: Duration) {
         let weak = self.downgrade();
-        glib::timeout_add_local_once(delay.max(MIN_FRAME_DELAY), move || {
+        let timer = glib::timeout_add_local_once(delay.max(MIN_FRAME_DELAY), move || {
             if let Some(this) = weak.upgrade() {
+                this.imp().timer.take();
                 this.tick();
             }
         });
+        self.imp().timer.replace(Some(timer));
+    }
+
+    /// Moves (`true`) or holds on the frame it is on.
+    /// Held, it goes back to its first frame; moving again, it starts
+    /// from there.
+    fn set_playing(&self, playing: bool) {
+        let imp = self.imp();
+        if imp.playing.replace(playing) != playing {
+            self.rewind();
+        }
+        if playing && imp.timer.borrow().is_none() {
+            self.tick_after(Duration::ZERO);
+        }
+    }
+
+    fn rewind(&self) {
+        let imp = self.imp();
+        let Some(animation) = imp.animation.borrow().clone() else {
+            return;
+        };
+        let iter = animation.iter(Some(SystemTime::now()));
+        imp.frame.replace(Some(texture(&iter.pixbuf())));
+        imp.iter.replace(Some(iter));
+        self.invalidate_contents();
     }
 
     fn tick(&self) {
+        // Held: `set_playing` starts it again.
+        if !self.imp().playing.get() {
+            return;
+        }
         if !any_window_active() {
             self.tick_after(PAUSED_CHECK);
             return;

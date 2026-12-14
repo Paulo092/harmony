@@ -13,6 +13,7 @@ use crate::sounds::{self, Sound};
 use crate::widgets::{label, section};
 
 const GROUP: &str = "sound";
+const LOOK: &str = "look";
 /// Written this long after the last change: a slider changes many times a
 /// second while dragged.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -29,6 +30,9 @@ pub(crate) struct SoundSettings {
     pub(crate) interface: f64,
     /// The chat's videos.
     pub(crate) videos: f64,
+    /// Animated avatars move only while their person speaks (not a sound,
+    /// but it lives in the same menu).
+    pub(crate) animate_when_speaking: bool,
 }
 
 impl Default for SoundSettings {
@@ -38,6 +42,7 @@ impl Default for SoundSettings {
             music: 1.0,
             interface: 1.0,
             videos: 1.0,
+            animate_when_speaking: false,
         }
     }
 }
@@ -112,6 +117,7 @@ fn load() -> SoundSettings {
         sound.music = volume("music", sound.music);
         sound.interface = volume("interface", sound.interface);
         sound.videos = volume("videos", sound.videos);
+        sound.animate_when_speaking = keys.boolean(LOOK, "animate-only-speaking").unwrap_or(false);
     }
     // Up to 0.6.2 the music's on/off was a file of its own.
     let old = dir.join("home-music-off");
@@ -153,6 +159,7 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_double(GROUP, "music", sound.music);
     keys.set_double(GROUP, "interface", sound.interface);
     keys.set_double(GROUP, "videos", sound.videos);
+    keys.set_boolean(LOOK, "animate-only-speaking", sound.animate_when_speaking);
     keys.save_to_file(&path)
 }
 
@@ -198,6 +205,27 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     content.append(&interface);
     content.append(&label("Vídeos do chat", &[]));
     content.append(&videos);
+
+    let when_speaking = gtk::Switch::builder()
+        .active(current.animate_when_speaking)
+        .valign(gtk::Align::Center)
+        .build();
+    let when_speaking_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let when_speaking_label =
+        crate::widgets::paragraph("Fotos animadas só se mexem quando a pessoa fala", &[]);
+    when_speaking_label.set_hexpand(true);
+    when_speaking_row.append(&when_speaking_label);
+    when_speaking_row.append(&when_speaking);
+    let photos = section("Fotos");
+    photos.set_margin_top(10);
+    content.append(&photos);
+    content.append(&when_speaking_row);
+    when_speaking.connect_active_notify(|switch| {
+        set_sound(SoundSettings {
+            animate_when_speaking: switch.is_active(),
+            ..sound()
+        });
+    });
 
     music_on.connect_active_notify({
         let music = music.clone();
@@ -248,17 +276,20 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         music.downgrade(),
         interface.downgrade(),
         videos.downgrade(),
+        when_speaking.downgrade(),
     );
     watch_sound(move |s| {
-        let (Some(on), Some(music), Some(interface), Some(videos)) = (
+        let (Some(on), Some(music), Some(interface), Some(videos), Some(when_speaking)) = (
             weak.0.upgrade(),
             weak.1.upgrade(),
             weak.2.upgrade(),
             weak.3.upgrade(),
+            weak.4.upgrade(),
         ) else {
             return false;
         };
         on.set_active(s.music_on);
+        when_speaking.set_active(s.animate_when_speaking);
         for (scale, value) in [
             (music, s.music),
             (interface, s.interface),
@@ -273,8 +304,8 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
 
     let popover = gtk::Popover::builder().child(&content).build();
     gtk::MenuButton::builder()
-        .icon_name("audio-volume-high-symbolic")
-        .tooltip_text("Sons")
+        .icon_name("preferences-system-symbolic")
+        .tooltip_text("Configurações: sons e fotos animadas")
         .css_classes(["flat"])
         .popover(&popover)
         .build()

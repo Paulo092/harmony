@@ -743,7 +743,10 @@ impl Room {
                 }
                 self.show_banner("A conexão caiu. Reconectando…");
             }
-            RoomEvent::Voice(event) => self.voice.update(&event),
+            RoomEvent::Voice(event) => {
+                faces::voice(&event);
+                self.voice.update(&event);
+            }
             RoomEvent::Profile { peer, profile } => faces::set_profile(Who::Peer(peer), &profile),
             RoomEvent::Chat(event) => {
                 let shown = match &event {
