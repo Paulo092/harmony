@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.6.2, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
+> **Estado:** v1.0.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -187,6 +187,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.4: chat de texto na sala, direto entre os computadores, sem histórico
 - [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [x] v0.6: imagens, vídeos e arquivos no chat
-- [ ] v1.0: app completo, salas de até 5 pessoas (o link `harmony://` já funciona desde a v0.3.1)
+- [x] v1.0: app completo, salas de até 5 pessoas, link `harmony://`, menu de sons, registro do app no modo desenvolvedor
+- [ ] Depois da v1.0: taxa de vídeo que se adapta à internet, sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

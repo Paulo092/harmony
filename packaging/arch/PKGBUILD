@@ -7,7 +7,7 @@
 # AUR helpers (yay) "upgraded" this package to it. Up to 0.6.2 this package
 # was called `harmony`.
 pkgname=harmony-p2p
-pkgver=0.6.2
+pkgver=1.0.0
 pkgrel=1
 pkgdesc='P2P screen sharing for Linux with system audio'
 arch=('x86_64')
