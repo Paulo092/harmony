@@ -25,7 +25,15 @@ WORK=${WORK:-/build}
 
 CLOUDFLARED_VERSION=2026.12.0
 CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef  # release notes
+# Every tool has a fixed version and its SHA-256 (checked against the
+# digest GitHub publishes for the release asset): a changed file stops the
+# build instead of building Harmony.
 LINUXDEPLOY_VERSION=1-alpha-20251107-1
+LINUXDEPLOY_SHA256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+APPIMAGETOOL_VERSION=1.9.1
+APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+RUNTIME_VERSION=20251108
+RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 GST_PLUGIN_COMMIT=432af639725bc8b99df12351e86bb2e8a6b3585f
 GST_PLUGIN_SHA256=d1cf90701047aa9583c274bb66dd82db352255374fbfb8f3c4c89a05fe23bce0
 GTK_PLUGIN_COMMIT=7a3fbc31a9e5075073ff8790f26effbac5f84453
@@ -79,32 +87,36 @@ cargo build --release --locked --manifest-path "$SRC/Cargo.toml" \
 echo "==> Tools"
 tools="$WORK/tools"
 mkdir -p "$tools"
-fetch() { # url file [sha256]
+fetch() { # url file sha256
+  # A cached copy from another version (or tampered with) is fetched again.
+  if [ -f "$tools/$2" ] && ! echo "$3  $tools/$2" | sha256sum -c --quiet --status; then
+    rm -f "$tools/$2"
+  fi
   if [ ! -f "$tools/$2" ]; then
     curl -sSfLo "$tools/$2.part" "$1"
+    if ! echo "$3  $tools/$2.part" | sha256sum -c --quiet --status; then
+      echo "error: $2 does not match its SHA-256 ($1)" >&2
+      rm -f "$tools/$2.part"
+      exit 1
+    fi
     mv "$tools/$2.part" "$tools/$2"
-  fi
-  if [ -n "${3:-}" ]; then
-    echo "$3  $tools/$2" | sha256sum -c --quiet
   fi
   chmod +x "$tools/$2"
 }
 fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/$LINUXDEPLOY_VERSION/linuxdeploy-x86_64.AppImage" \
-  linuxdeploy-x86_64.AppImage
+  linuxdeploy-x86_64.AppImage "$LINUXDEPLOY_SHA256"
 fetch "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gstreamer/$GST_PLUGIN_COMMIT/linuxdeploy-plugin-gstreamer.sh" \
   linuxdeploy-plugin-gstreamer.sh "$GST_PLUGIN_SHA256"
 fetch "https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/$GTK_PLUGIN_COMMIT/linuxdeploy-plugin-gtk.sh" \
   linuxdeploy-plugin-gtk.sh "$GTK_PLUGIN_SHA256"
-# Only "continuous" builds exist; they carry the static runtime.
-fetch https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
-  appimagetool-x86_64.AppImage
-# The AppImage runtime: appimagetool would download it on every run.
-fetch https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
-  runtime-x86_64
+fetch "https://github.com/AppImage/appimagetool/releases/download/$APPIMAGETOOL_VERSION/appimagetool-x86_64.AppImage" \
+  appimagetool-x86_64.AppImage "$APPIMAGETOOL_SHA256"
+# The static AppImage runtime (no libfuse2): appimagetool would download
+# the newest one, unchecked, on every run.
+fetch "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_VERSION/runtime-x86_64" \
+  runtime-x86_64 "$RUNTIME_SHA256"
 fetch "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64" \
   cloudflared "$CLOUDFLARED_SHA256"
-echo "Tool checksums (recorded in the build log):"
-(cd "$tools" && sha256sum linuxdeploy-x86_64.AppImage appimagetool-x86_64.AppImage)
 export PATH="$tools:$PATH"
 
 echo "==> AppDir"
@@ -132,8 +144,14 @@ export GSTREAMER_PLUGINS_DIR="$plugins"
 export GSTREAMER_HELPERS_DIR=/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0
 export DEPLOY_GTK_VERSION=4
 data="$SRC/apps/desktop/data"
+# The packages' entry runs /usr/bin/harmony; linuxdeploy wants the bare
+# name, found in the AppDir (the app rewrites Exec to the AppImage's path
+# when it adds itself to the menu, see apps/desktop/src/appimage.rs).
+desktop="$WORK/io.github.harmony.Harmony.desktop"
+sed 's|^Exec=/usr/bin/harmony |Exec=harmony |' "$data/io.github.harmony.Harmony.desktop" > "$desktop"
+grep -q '^Exec=harmony ' "$desktop" || { echo "unexpected Exec in the .desktop file" >&2; exit 1; }
 linuxdeploy-x86_64.AppImage --appdir "$appdir" \
-  --desktop-file "$data/io.github.harmony.Harmony.desktop" \
+  --desktop-file "$desktop" \
   --icon-file "$data/io.github.harmony.Harmony.svg" \
   --executable "$appdir/usr/bin/harmony" \
   --executable "$appdir/usr/bin/harmony-send" \
