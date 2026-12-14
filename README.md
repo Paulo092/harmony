@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v0.6.2, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Já há AppImage (sem instalar nada); o Flatpak ainda não existe (veja o [roteiro](#roteiro)).
+> **Estado:** v0.6.2, em desenvolvimento. Já dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -68,6 +68,8 @@ cd packaging/arch
 makepkg -si
 sudo pacman -S cloudflared   # só quem vai transmitir precisa
 ```
+
+O pacote se chama `harmony-p2p`. Não instale o `harmony` do AUR: é outro programa (um tocador de música) e, se estiver instalado, o comando `harmony` no terminal abre ele, porque fica em `/usr/local/bin`. O atalho do menu sempre abre `/usr/bin/harmony`.
 
 ### Ubuntu 24.04+ / Zorin OS 18+
 
@@ -185,6 +187,6 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v0.4: chat de texto na sala, direto entre os computadores, sem histórico
 - [x] v0.5: sala de participantes iguais; qualquer um transmite, várias transmissões ao mesmo tempo
 - [x] v0.6: imagens, vídeos e arquivos no chat
-- [ ] v1.0: app completo, salas de até 5 pessoas, Flatpak (o link `harmony://` já funciona desde a v0.3.1)
+- [ ] v1.0: app completo, salas de até 5 pessoas (o link `harmony://` já funciona desde a v0.3.1)
 - [ ] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (já feitos: link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle; falta: servidor da sala mais fechado e outros; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

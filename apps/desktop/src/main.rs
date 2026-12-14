@@ -8,6 +8,7 @@
 mod appimage;
 mod chat_panel;
 mod clip_view;
+mod logfile;
 mod relay;
 mod room;
 mod room_page;
@@ -23,7 +24,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use adw::prelude::*;
 use anyhow::Context;
 use gtk::{gio, glib};
-use tracing_subscriber::EnvFilter;
 
 const APP_ID: &str = "io.github.harmony.Harmony";
 /// The app icon (SVG), embedded for the home page and the AppImage menu entry.
@@ -32,7 +32,7 @@ pub(crate) const APP_ICON: &[u8] = include_bytes!("../data/io.github.harmony.Har
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 /// Developer mode: shows what only helps to test the app, such as the
-/// room's link on this machine. On from the start with `HARMONY_DEV=1`;
+/// room's link on this machine and the app's log. On from the start with `HARMONY_DEV=1`;
 /// F1 turns it on and off (until the app closes).
 pub(crate) fn dev_mode() -> bool {
     dev_flag().load(Ordering::Relaxed)
@@ -66,11 +66,7 @@ fn main() -> anyhow::Result<glib::ExitCode> {
     // starts. The name the sound server shows stays "Harmony".
     glib::set_prgname(Some(APP_ID));
     glib::set_application_name("Harmony");
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    logfile::init();
     harmony_media::init()?;
     if std::env::args().nth(1).as_deref() == Some("--check") {
         let ok = harmony_media::check::report();

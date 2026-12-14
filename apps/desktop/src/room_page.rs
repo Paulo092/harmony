@@ -290,6 +290,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     chat_title.set_margin_start(6);
     header.pack_start(&chat_title);
     header.pack_start(&subtitle);
+    header.pack_end(&ui.log_button());
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&main));

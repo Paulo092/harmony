@@ -34,7 +34,7 @@ pub async fn page(Path(room): Path<String>) -> Response {
 <p>Abrindo o Harmony… Se nada acontecer, clique no botão.</p>
 <p><a class="button" id="open" href="">Abrir no Harmony</a></p>
 <h2>Ainda não tem o app?</h2>
-<p>O Harmony funciona no Linux. Instale pelo Flathub ou baixe o AppImage e depois volte a este link.</p>
+<p>O Harmony funciona no Linux. Baixe o AppImage (ou instale o pacote <code>.deb</code> ou o do Arch) e depois volte a este link.</p>
 <p>Também dá para copiar o endereço desta página e colar em “Entrar numa sala”: <code id="invite"></code></p>
 <script>
   // harmony://<this host>/s/<id>: the same address, so the app finds the room.

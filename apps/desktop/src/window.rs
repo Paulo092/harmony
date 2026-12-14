@@ -40,6 +40,8 @@ pub(crate) struct Ui {
     nav: adw::NavigationView,
     toasts: adw::ToastOverlay,
     pub(crate) state: Rc<RefCell<State>>,
+    /// Shown only in developer mode.
+    dev_widgets: Rc<RefCell<Vec<glib::WeakRef<gtk::Widget>>>>,
 }
 
 pub fn build(app: &adw::Application, link: Option<String>) {
@@ -60,6 +62,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
         nav: nav.clone(),
         toasts,
         state: Rc::default(),
+        dev_widgets: Rc::default(),
     };
 
     nav.add(&home_page(&ui, link.as_deref()));
@@ -94,11 +97,15 @@ fn dev_mode_key(ui: &Ui) {
     let toggle = gtk::CallbackAction::new({
         let ui = ui.clone();
         move |_, _| {
-            ui.toast(if crate::toggle_dev_mode() {
+            let on = crate::toggle_dev_mode();
+            ui.toast(if on {
                 "Modo desenvolvedor ligado"
             } else {
                 "Modo desenvolvedor desligado"
             });
+            ui.dev_widgets
+                .borrow_mut()
+                .retain(|widget| widget.upgrade().inspect(|w| w.set_visible(on)).is_some());
             glib::Propagation::Stop
         }
     });
@@ -116,6 +123,25 @@ impl Ui {
         let dialog = adw::AlertDialog::new(Some(heading), Some(body));
         dialog.add_response("ok", "OK");
         dialog.present(Some(&self.window));
+    }
+
+    /// "Registro" (the app's log), for the header bars; only in developer
+    /// mode.
+    pub(crate) fn log_button(&self) -> gtk::Button {
+        let button = gtk::Button::builder()
+            .icon_name("utilities-terminal-symbolic")
+            .tooltip_text("Registro do app")
+            .css_classes(["flat"])
+            .visible(crate::dev_mode())
+            .build();
+        button.connect_clicked({
+            let window = self.window.clone();
+            move |_| crate::logfile::dialog(&window)
+        });
+        self.dev_widgets
+            .borrow_mut()
+            .push(button.upcast_ref::<gtk::Widget>().downgrade());
+        button
     }
 
     pub(crate) fn toast(&self, text: &str) {
@@ -314,6 +340,7 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     let music = HomeMusic::new();
     let header = adw::HeaderBar::builder().show_title(false).build();
     header.pack_end(&music_button(&music));
+    header.pack_end(&ui.log_button());
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&bin));
