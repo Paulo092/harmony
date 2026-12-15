@@ -16,8 +16,9 @@ use gtk::gdk_pixbuf::{InterpType, Pixbuf};
 use gtk::{gio, glib};
 use harmony_media::profile::Profile;
 use harmony_protocol::{
-    ImageFormat, MAX_ANIMATION_FRAMES, MAX_BIO_CHARS, ProfileImageError, ProfilePart,
-    check_profile_image, clean_bio, gif_frames, image_info,
+    Card, Holo, ImageFormat, MAX_ANIMATION_FRAMES, MAX_BIO_CHARS, MAX_CARD_NUMBER,
+    ProfileImageError, ProfilePart, check_profile_image, clean_bio, gif_frames, image_info,
+    valid_card_id,
 };
 
 use crate::faces::{self, Who};
@@ -106,16 +107,50 @@ fn file_name(part: ProfilePart) -> &'static str {
     }
 }
 
+/// A new card id: 128 random bits as lowercase hex.
+fn new_card_id() -> String {
+    glib::uuid_string_random().replace('-', "")
+}
+
+/// Our card as saved; a new id the first time.
+fn load_card(keys: &glib::KeyFile) -> Card {
+    Card {
+        id: keys
+            .string(GROUP, "card-id")
+            .ok()
+            .map(|id| id.to_string())
+            .filter(|id| valid_card_id(id))
+            .unwrap_or_else(new_card_id),
+        number: keys
+            .integer(GROUP, "card-number")
+            .ok()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n <= MAX_CARD_NUMBER),
+        holo: keys
+            .string(GROUP, "card-holo")
+            .map(|h| Holo::from_name(&h))
+            .unwrap_or_default(),
+        keep: keys.boolean(GROUP, "card-keep").unwrap_or(true),
+    }
+}
+
 fn load() -> Profile {
-    let mut profile = Profile::default();
+    let mut profile = Profile {
+        card: Some(load_card(&glib::KeyFile::new())),
+        ..Profile::default()
+    };
     let Some(dir) = dir() else {
         return profile;
     };
     let keys = glib::KeyFile::new();
-    if keys
+    let loaded = keys
         .load_from_file(dir.join("profile.ini"), glib::KeyFileFlags::NONE)
-        .is_ok()
-    {
+        .is_ok();
+    let card = load_card(&keys);
+    let new_id =
+        keys.string(GROUP, "card-id").map(|id| id.to_string()).ok() != Some(card.id.clone());
+    profile.card = Some(card);
+    if loaded {
         profile.bio = keys
             .string(GROUP, "bio")
             .map(|b| clean_bio(&b))
@@ -137,6 +172,10 @@ fn load() -> Profile {
     };
     profile.avatar = read(ProfilePart::Avatar);
     profile.banner = read(ProfilePart::Banner);
+    // The id is made once: kept at once, so it stays the same.
+    if new_id && let Err(err) = save(&profile) {
+        tracing::warn!("cannot keep the card's id: {err}");
+    }
     profile
 }
 
@@ -149,6 +188,14 @@ fn save(profile: &Profile) -> Result<(), String> {
     keys.set_string(GROUP, "bio", &profile.bio);
     if let Some(color) = profile.color {
         keys.set_string(GROUP, "color", &format!("#{color:06x}"));
+    }
+    if let Some(card) = &profile.card {
+        keys.set_string(GROUP, "card-id", &card.id);
+        if let Some(number) = card.number {
+            keys.set_integer(GROUP, "card-number", i32::from(number));
+        }
+        keys.set_string(GROUP, "card-holo", card.holo.as_str());
+        keys.set_boolean(GROUP, "card-keep", card.keep);
     }
     keys.save_to_file(dir.join("profile.ini"))
         .map_err(|e| e.to_string())?;
@@ -374,6 +421,87 @@ fn picture_row(
     (row, remove)
 }
 
+/// Our card's number, pattern and permission, applied to `current()`.
+fn change_card(change: impl FnOnce(&mut Card)) {
+    let mut profile = current();
+    if let Some(card) = profile.card.as_mut() {
+        change(card);
+        set(profile);
+    }
+}
+
+/// The "Cartão" group of the editor.
+fn card_settings(profile: &Profile) -> adw::PreferencesGroup {
+    let card = profile.card.clone();
+    let number = card.as_ref().and_then(|c| c.number);
+    let spin = adw::SpinRow::with_range(0.0, f64::from(MAX_CARD_NUMBER), 1.0);
+    spin.set_title("Número");
+    spin.set_value(f64::from(number.unwrap_or(0)));
+    let with_number = adw::ExpanderRow::builder()
+        .title("Número no cartão")
+        .subtitle("De 0 a 999, como um número de camisa")
+        .show_enable_switch(true)
+        .enable_expansion(number.is_some())
+        .build();
+    with_number.add_row(&spin);
+    let apply_number = {
+        let (spin, with_number) = (spin.clone(), with_number.clone());
+        move || {
+            let number = with_number
+                .enables_expansion()
+                .then(|| u16::try_from(spin.value() as i64).unwrap_or(0));
+            change_card(|card| card.number = number);
+        }
+    };
+    spin.connect_value_notify({
+        let apply = apply_number.clone();
+        move |_| apply()
+    });
+    with_number.connect_enable_expansion_notify(move |_| apply_number());
+
+    let names: Vec<&str> = Holo::ALL
+        .iter()
+        .map(|h| crate::card::holo_name(*h))
+        .collect();
+    let holo = adw::ComboRow::builder()
+        .title("Holográfico")
+        .subtitle("O brilho que aparece quando inclinam o cartão")
+        .model(&gtk::StringList::new(&names))
+        .build();
+    let chosen = card.as_ref().map(|c| c.holo).unwrap_or_default();
+    if let Some(i) = Holo::ALL.iter().position(|h| *h == chosen) {
+        holo.set_selected(u32::try_from(i).unwrap_or(0));
+    }
+    holo.connect_selected_notify(|row| {
+        if let Some(holo) = Holo::ALL.get(row.selected() as usize) {
+            change_card(|card| card.holo = *holo);
+        }
+    });
+
+    let keep = adw::SwitchRow::builder()
+        .title("Deixar que guardem meu cartão")
+        .subtitle(
+            "Quem estiver numa sala com você guarda seu cartão na coleção. \
+             Desligado, o app dos outros não guarda e apaga o que tinha \
+             (é um pedido: um app modificado poderia ignorar).",
+        )
+        .active(card.as_ref().is_none_or(|c| c.keep))
+        .build();
+    keep.connect_active_notify(|row| {
+        let keep = row.is_active();
+        change_card(|card| card.keep = keep);
+    });
+
+    let group = adw::PreferencesGroup::builder()
+        .title("Cartão")
+        .description("Passe o mouse sobre o cartão acima para ver o brilho.")
+        .build();
+    group.add(&with_number);
+    group.add(&holo);
+    group.add(&keep);
+    group
+}
+
 /// The dialog that edits our profile; changes apply as they are made.
 pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
     let profile = current();
@@ -444,6 +572,8 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
     let colors = adw::PreferencesGroup::builder().title("Cor").build();
     colors.add(&color_row);
 
+    let card_group = card_settings(&profile);
+
     let bio = gtk::TextView::builder()
         .wrap_mode(gtk::WrapMode::WordChar)
         .accepts_tab(false)
@@ -493,6 +623,7 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
     page.add(&top);
     page.add(&pictures);
     page.add(&colors);
+    page.add(&card_group);
     page.add(&about);
     toasts.set_child(Some(&page));
     let view = adw::ToolbarView::new();

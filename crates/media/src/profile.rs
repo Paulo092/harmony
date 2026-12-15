@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use gst::glib;
 use gstreamer as gst;
 use harmony_protocol::{
-    ChatMessage, PeerId, ProfileImage, ProfilePart, check_profile_image, clean_bio,
+    Card, ChatMessage, PeerId, ProfileImage, ProfilePart, check_profile_image, clean_bio,
 };
 
 use crate::chat::Outbox;
@@ -22,6 +22,8 @@ pub struct Profile {
     pub color: Option<u32>,
     pub avatar: Option<glib::Bytes>,
     pub banner: Option<glib::Bytes>,
+    /// The profile as a collectible card (from 1.3; `None` from 1.2).
+    pub card: Option<Card>,
 }
 
 /// SHA-256 of `data`, lowercase hex.
@@ -55,7 +57,13 @@ pub(crate) fn announce(profile: &Profile, outbox: &Outbox) -> ChatMessage {
     if profile.banner.is_none() {
         outbox.pin(ProfilePart::Banner, None);
     }
-    ChatMessage::profile(&profile.bio, profile.color, avatar, banner)
+    ChatMessage::profile(
+        &profile.bio,
+        profile.color,
+        avatar,
+        banner,
+        profile.card.clone(),
+    )
 }
 
 /// What someone announced.
@@ -65,6 +73,7 @@ struct Announced {
     color: Option<u32>,
     avatar: Option<ProfileImage>,
     banner: Option<ProfileImage>,
+    card: Option<Card>,
 }
 
 impl Announced {
@@ -101,6 +110,7 @@ impl Profiles {
             color,
             avatar,
             banner,
+            card,
         } = message
         else {
             return None;
@@ -114,6 +124,7 @@ impl Profiles {
                 color,
                 avatar,
                 banner,
+                card,
             },
         );
         self.profile(peer)
@@ -133,6 +144,17 @@ impl Profiles {
             color: announced.color,
             avatar: have(&announced.avatar),
             banner: have(&announced.banner),
+            card: announced.card.clone(),
+        })
+    }
+
+    /// Whether we have every picture `peer` announced.
+    pub(crate) fn complete(&self, peer: PeerId) -> bool {
+        self.announced.get(&peer).is_some_and(|announced| {
+            [ProfilePart::Avatar, ProfilePart::Banner]
+                .into_iter()
+                .filter_map(|part| announced.image(part))
+                .all(|i| self.images.contains_key(&i.sha256))
         })
     }
 
@@ -220,6 +242,12 @@ mod tests {
             color: Some(0x3dd68c),
             avatar: Some(gif()),
             banner: None,
+            card: Some(Card {
+                id: "c4".repeat(16),
+                number: Some(42),
+                holo: harmony_protocol::Holo::Lines,
+                keep: true,
+            }),
         };
         let message = announce(&ours, &outbox);
         let ChatMessage::Profile {
@@ -238,7 +266,9 @@ mod tests {
         let peer = PeerId(4);
         let mut profiles = Profiles::default();
         let shown = profiles.announced(peer, message.clone()).unwrap();
+        assert!(!profiles.complete(peer));
         assert_eq!(shown.bio, "oi");
+        assert_eq!(shown.card, ours.card);
         assert_eq!(shown.avatar, None);
         let wanted = profiles.missing(peer);
         assert_eq!(
@@ -259,6 +289,7 @@ mod tests {
         profiles.fetching(peer, avatar.id);
         let shown = profiles.arrived(peer, avatar.id, gif()).unwrap();
         assert_eq!(shown.avatar, Some(gif()));
+        assert!(profiles.complete(peer));
 
         // Back after leaving: the picture is already here.
         profiles.forget(peer);

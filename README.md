@@ -190,8 +190,9 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v1.0: app completo, salas de até 5 pessoas, link `harmony://`, menu de sons, registro do app no modo desenvolvedor
 - [x] v1.1: perfil com foto, fundo, cor e descrição (GIF animado vale)
 - [x] v1.1.1: cor do perfil no nome e no contorno de fala, cor de destaque do app
-- [ ] Personalização: "Jogando X" automático pela Steam, som de entrada, ícone do app, emojis personalizados
 - [x] v1.2: taxa de vídeo que se adapta à internet de quem assiste
+- [x] Cartões colecionáveis com efeito holográfico (próxima versão)
+- [ ] Personalização: "Jogando X" automático pela Steam, som de entrada, ícone do app, emojis personalizados
 - [ ] Depois: sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

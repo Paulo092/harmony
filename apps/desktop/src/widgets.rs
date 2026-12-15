@@ -113,7 +113,7 @@ fn luminance(color: u32) -> f64 {
 }
 
 /// `a` with `amount` (0 to 1) of `b` mixed in.
-fn mix(a: u32, b: u32, amount: f64) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, amount: f64) -> u32 {
     let channel = |shift: u32| {
         let (a, b) = (
             f64::from((a >> shift) & 0xff),

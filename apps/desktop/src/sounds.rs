@@ -27,6 +27,8 @@ pub(crate) enum Sound {
     MicOff,
     ShareStarted,
     ShareEnded,
+    /// Someone's card came into the collection.
+    CardKept,
 }
 
 impl Sound {
@@ -42,6 +44,8 @@ impl Sound {
             Self::MicOff => include_bytes!("../data/sounds/mic_off.wav"),
             Self::ShareStarted => include_bytes!("../data/sounds/share_started.wav"),
             Self::ShareEnded => include_bytes!("../data/sounds/share_ended.wav"),
+            // Made for saved clips, which do not exist yet.
+            Self::CardKept => include_bytes!("../data/sounds/clip_saved.wav"),
         }
     }
 }

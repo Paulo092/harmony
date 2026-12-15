@@ -15,7 +15,9 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 use harmony_media::profile::Profile;
 use harmony_media::session::VoiceEvent;
 use harmony_media::voice::Speaker;
-use harmony_protocol::{PeerId, ProfilePart, check_profile_image};
+use harmony_protocol::{Card, PeerId, ProfilePart, check_profile_image};
+
+use crate::card::{HoloCard, Look};
 
 use crate::widgets::{initial, label, paragraph, person_color, readable, text_on};
 
@@ -42,6 +44,8 @@ struct Face {
     name: String,
     bio: String,
     color: Option<u32>,
+    /// Their collectible card (from 1.3).
+    card: Option<Card>,
     avatar: Option<gdk::Paintable>,
     /// The same picture for the room's sidebar, where an animation may
     /// move only while the person speaks; its own copy, so the card and
@@ -199,6 +203,11 @@ fn tint(widget: &impl IsA<gtk::Widget>, color: Option<u32>) {
     }
 }
 
+/// What `who` is called, as far as known (empty before they joined).
+pub(crate) fn name(who: Who) -> String {
+    with_face(who, |face| face.name.clone())
+}
+
 /// `who` is now called `name`.
 pub(crate) fn set_name(who: Who, name: &str) {
     let changed = with_face(who, |face| {
@@ -217,6 +226,7 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
         face.generation += 1;
         face.bio = profile.bio.clone();
         face.color = profile.color;
+        face.card = profile.card.clone();
         let decode_avatar = face.avatar_bytes != profile.avatar;
         let decode_banner = face.banner_bytes != profile.banner;
         if decode_avatar {
@@ -670,16 +680,59 @@ fn color_class(color: u32) -> String {
     class
 }
 
-/// The profile card of `who`: banner, picture, name and text, as known now.
+/// The profile card of `who`, as known now: their collectible card and
+/// what they wrote; someone on 1.2 has no collectible card, and gets the
+/// plain one (banner, picture, name and text).
 pub(crate) fn card(who: Who) -> gtk::Box {
-    let (name, bio, color, banner) = with_face(who, |face| {
+    let (name, bio, color, banner, art, collectible) = with_face(who, |face| {
         (
             face.name.clone(),
             face.bio.clone(),
             face.color,
             face.banner.clone(),
+            face.avatar.clone(),
+            face.card.clone(),
         )
     });
+    if let Some(collectible) = collectible {
+        let root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .width_request(300)
+            .css_classes(["harmony-collectible"])
+            .build();
+        root.append(&HoloCard::new(
+            Look {
+                name: name.clone(),
+                color,
+                number: collectible.number,
+                holo: collectible.holo,
+                art,
+                backdrop: banner.clone(),
+                place: None,
+            },
+            0.8,
+        ));
+        let texts = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_start(16)
+            .margin_end(16)
+            .margin_bottom(16)
+            .build();
+        if who == Who::Me {
+            let me = label("Você", &["harmony-muted", "harmony-small"]);
+            me.set_halign(gtk::Align::Center);
+            texts.append(&me);
+        }
+        if !bio.is_empty() {
+            let bio = paragraph(&bio, &["harmony-profile-bio"]);
+            bio.set_justify(gtk::Justification::Center);
+            bio.set_max_width_chars(36);
+            texts.append(&bio);
+        }
+        root.append(&texts);
+        return root;
+    }
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .width_request(300)

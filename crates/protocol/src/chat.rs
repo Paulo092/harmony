@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::card::Card;
 use crate::profile::{ProfileImage, ProfilePart, checked_color, clean_bio};
 
 /// Label of the data channel carrying [`ChatMessage`]s.
@@ -74,6 +75,9 @@ pub enum ChatMessage {
         avatar: Option<ProfileImage>,
         #[serde(default)]
         banner: Option<ProfileImage>,
+        /// From 1.3: the profile as a collectible card ([`crate::card`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<Card>,
     },
 }
 
@@ -119,19 +123,21 @@ impl ChatMessage {
         })
     }
 
-    /// A profile: the text is cleaned up ([`clean_bio`]); a colour or a
-    /// picture that cannot be is left out.
+    /// A profile: the text is cleaned up ([`clean_bio`]); a colour, a
+    /// picture or a card that cannot be is left out.
     pub fn profile(
         bio: &str,
         color: Option<u32>,
         avatar: Option<ProfileImage>,
         banner: Option<ProfileImage>,
+        card: Option<Card>,
     ) -> Self {
         Self::Profile {
             bio: clean_bio(bio),
             color: checked_color(color),
             avatar: ProfileImage::checked(avatar, ProfilePart::Avatar),
             banner: ProfileImage::checked(banner, ProfilePart::Banner),
+            card: Card::checked(card),
         }
     }
 
@@ -153,7 +159,8 @@ impl ChatMessage {
                 color,
                 avatar,
                 banner,
-            } => Ok(Self::profile(&bio, color, avatar, banner)),
+                card,
+            } => Ok(Self::profile(&bio, color, avatar, banner, card)),
             other => Ok(other),
         }
     }
@@ -256,21 +263,44 @@ mod tests {
             size: 5000,
             sha256: "0f".repeat(32),
         };
-        let sent = ChatMessage::profile("  sobre mim  ", Some(0xff7a1a), Some(avatar), None);
+        let sent = ChatMessage::profile("  sobre mim  ", Some(0xff7a1a), Some(avatar), None, None);
         let json = sent.to_json();
         assert_eq!(ChatMessage::from_json(&json), Ok(sent));
         assert!(json.contains(r#""type":"profile""#));
 
         // Only the type: an empty profile.
         let empty = ChatMessage::from_json(r#"{"type":"profile"}"#).unwrap();
-        assert_eq!(empty, ChatMessage::profile("", None, None, None));
+        assert_eq!(empty, ChatMessage::profile("", None, None, None, None));
 
         // A bad colour and a bad hash are left out, the rest stays.
         let odd = r#"{"type":"profile","bio":"oi","color":99999999,
             "banner":{"id":1,"size":10,"sha256":"xyz"}}"#;
         assert_eq!(
             ChatMessage::from_json(odd),
-            Ok(ChatMessage::profile("oi", None, None, None))
+            Ok(ChatMessage::profile("oi", None, None, None, None))
+        );
+    }
+
+    #[test]
+    fn profile_with_card() {
+        let card = crate::Card {
+            id: "ab".repeat(16),
+            number: Some(7),
+            holo: crate::Holo::Stars,
+            keep: false,
+        };
+        let sent = ChatMessage::profile("", None, None, None, Some(card));
+        let json = sent.to_json();
+        assert!(json.contains(r#""holo":"stars""#));
+        assert_eq!(ChatMessage::from_json(&json), Ok(sent));
+        // No card, no field: what 1.2 sends and reads.
+        let plain = ChatMessage::profile("oi", None, None, None, None).to_json();
+        assert!(!plain.contains("card"));
+        // A card with a bad id is left out.
+        let bad = r#"{"type":"profile","card":{"id":"x"}}"#;
+        assert_eq!(
+            ChatMessage::from_json(bad),
+            Ok(ChatMessage::profile("", None, None, None, None))
         );
     }
 

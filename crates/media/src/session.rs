@@ -204,10 +204,11 @@ pub enum RoomEvent {
     Voice(VoiceEvent),
     Chat(ChatEvent),
     /// Someone's profile, as far as it came: again when a picture arrives
-    /// or they change it.
+    /// or they change it. `complete`: every picture they announced is in.
     Profile {
         peer: PeerId,
         profile: Box<Profile>,
+        complete: bool,
     },
 }
 
@@ -1076,6 +1077,7 @@ impl Room {
         self.emit(RoomEvent::Profile {
             peer,
             profile: Box::new(profile),
+            complete: self.profiles.complete(peer),
         });
     }
 

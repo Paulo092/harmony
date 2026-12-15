@@ -747,7 +747,18 @@ impl Room {
                 faces::voice(&event);
                 self.voice.update(&event);
             }
-            RoomEvent::Profile { peer, profile } => faces::set_profile(Who::Peer(peer), &profile),
+            RoomEvent::Profile {
+                peer,
+                profile,
+                complete,
+            } => {
+                faces::set_profile(Who::Peer(peer), &profile);
+                if let Some(name) = crate::collection::met(peer, &profile, complete) {
+                    sounds::play(Sound::CardKept);
+                    self.ui
+                        .toast(&format!("Cartão de {name} guardado na coleção"));
+                }
+            }
             RoomEvent::Chat(event) => {
                 let shown = match &event {
                     ChatEvent::Received { from, text } => {

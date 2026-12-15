@@ -8,6 +8,7 @@
 //! The room's chat ([`ChatMessage`], files included) does not go through the
 //! server; it travels peer to peer over WebRTC data channels.
 
+mod card;
 mod chat;
 #[cfg(feature = "client")]
 pub mod client;
@@ -16,6 +17,7 @@ mod messages;
 mod profile;
 mod room_id;
 
+pub use card::{CARD_ID_LEN, Card, Holo, MAX_CARD_NUMBER, valid_card_id};
 pub use chat::{
     CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
     MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, check_file_size, clean_file_name,

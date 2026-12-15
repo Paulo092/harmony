@@ -208,6 +208,19 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
         .css_classes(["flat"])
         .build();
     edit_profile.connect_clicked(profile::editor);
+    let collection = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("view-grid-symbolic")
+                .label("Coleção")
+                .build(),
+        )
+        .tooltip_text("Os cartões de quem você encontrou")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .margin_start(8)
+        .build();
+    collection.connect_clicked(crate::collection::dialog);
     let brand = label("HARMONY", &["harmony-brand"]);
     brand.set_hexpand(true);
     let top = row(12);
@@ -220,6 +233,7 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     top.append(&avatar);
     top.append(&name);
     top.append(&edit_profile);
+    top.append(&collection);
     set_margins(&top, 20, 24);
 
     let mic = MicPicker::new();

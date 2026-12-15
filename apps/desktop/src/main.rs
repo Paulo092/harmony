@@ -6,8 +6,10 @@
 //! `HARMONY_DEV=1` (or F1 in the window) turns on developer mode ([`dev_mode`]).
 
 mod appimage;
+mod card;
 mod chat_panel;
 mod clip_view;
+mod collection;
 mod faces;
 mod logfile;
 mod profile;
