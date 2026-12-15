@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v1.2.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
+> **Estado:** v1.3.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -94,6 +94,7 @@ Abra **Harmony** pelo menu de aplicativos, ou rode `harmony` no terminal.
 - **Assistir:** cada transmissão no ar aparece num cartão embaixo; clique em *Assistir*. A primeira fica em destaque (clique duas vezes para tela cheia); as outras aparecem em miniatura — clique numa para destacá-la. Cada cartão tem o volume daquela transmissão.
 - **Chat:** o botão *Chat* no topo abre o painel de mensagens (com o número de mensagens não lidas). As mensagens vão direto para quem está na sala, não passam por servidor e não ficam guardadas: quem entra depois não vê as anteriores.
 - **Voz:** o botão do microfone fica no topo; o botão de pessoas mostra quem está na sala, o volume de cada um e quem está falando.
+- **Cartões:** cada perfil também é um cartão colecionável holográfico, com número e padrão de brilho escolhidos no editor do perfil (aba *Cartão*). Ao encontrar alguém numa sala, o cartão da pessoa entra na sua *Coleção*, na tela inicial; no perfil dela, *Ver cartão* mostra o cartão em destaque. Dá para não deixar que guardem o seu.
 
 Quem tem o app instalado pode simplesmente clicar no link do convite: a página abre o Harmony com o convite preenchido, e você entra ao clicar em "Entrar" (link `harmony://<endereço>/s/<id>`). Pelo terminal: `harmony 'https://…trycloudflare.com/s/<id>'`.
 
@@ -191,7 +192,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v1.1: perfil com foto, fundo, cor e descrição (GIF animado vale)
 - [x] v1.1.1: cor do perfil no nome e no contorno de fala, cor de destaque do app
 - [x] v1.2: taxa de vídeo que se adapta à internet de quem assiste
-- [x] Cartões colecionáveis com efeito holográfico (próxima versão)
+- [x] v1.3: cartões colecionáveis com efeito holográfico e a coleção na tela inicial
 - [ ] Personalização: "Jogando X" automático pela Steam, som de entrada, ícone do app, emojis personalizados
 - [ ] Depois: sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
