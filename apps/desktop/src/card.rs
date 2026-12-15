@@ -20,6 +20,11 @@ const CARD_W: f32 = 300.0;
 pub(crate) const CARD_H: f32 = 420.0;
 /// Room around the card for its tilt and shadow.
 pub(crate) const MARGIN: f32 = 40.0;
+/// How much finer than the screen the tilted card is drawn.
+const OVERSAMPLE: f32 = 2.0;
+/// The most pixels per point of the tilted card's picture (a big card on
+/// a HiDPI screen would otherwise make a huge picture every frame).
+const MAX_DENSITY: f32 = 4.0;
 const RADIUS: f32 = 16.0;
 /// Degrees at the card's edge.
 const MAX_TILT: f32 = 16.0;
@@ -303,15 +308,20 @@ impl HoloCard {
         // perspective in a window (seen with Vulkan and GL, GTK 4.24).
         match renderer.filter(|_| !flat) {
             Some(renderer) => {
-                let density = scale * self.scale_factor() as f32;
+                // Drawn finer than the screen and shrunk smoothly, so the
+                // tilt (which stretches one side) keeps text and photo sharp.
+                let density = (scale * self.scale_factor() as f32 * OVERSAMPLE).min(MAX_DENSITY);
                 let picture = gtk::Snapshot::new();
                 picture.scale(density, density);
                 self.draw_flat(&picture);
                 if let Some(node) = picture.to_node() {
                     let viewport =
                         graphene::Rect::new(0.0, 0.0, CARD_W * density, CARD_H * density);
-                    snapshot
-                        .append_texture(&renderer.render_texture(&node, Some(&viewport)), &card);
+                    snapshot.append_scaled_texture(
+                        &renderer.render_texture(&node, Some(&viewport)),
+                        gsk::ScalingFilter::Trilinear,
+                        &card,
+                    );
                 }
             }
             None => self.draw_flat(snapshot),
