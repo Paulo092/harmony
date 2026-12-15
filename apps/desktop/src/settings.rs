@@ -1,6 +1,6 @@
 //! What the app remembers between runs, in
 //! `$XDG_CONFIG_HOME/harmony/settings.ini` (a GLib key file), and the
-//! "Sons" menu that changes the sound settings.
+//! settings menu (the gear): sounds and the app's look.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -10,7 +10,7 @@ use adw::prelude::*;
 use gtk::glib;
 
 use crate::sounds::{self, Sound};
-use crate::widgets::{label, section};
+use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba, section};
 
 const GROUP: &str = "sound";
 const LOOK: &str = "look";
@@ -33,6 +33,8 @@ pub(crate) struct SoundSettings {
     /// Animated avatars move only while their person speaks (not a sound,
     /// but it lives in the same menu).
     pub(crate) animate_when_speaking: bool,
+    /// The app's accent colour (`None`: orange), only on this computer.
+    pub(crate) accent: Option<u32>,
 }
 
 impl Default for SoundSettings {
@@ -43,6 +45,7 @@ impl Default for SoundSettings {
             interface: 1.0,
             videos: 1.0,
             animate_when_speaking: false,
+            accent: None,
         }
     }
 }
@@ -118,6 +121,10 @@ fn load() -> SoundSettings {
         sound.interface = volume("interface", sound.interface);
         sound.videos = volume("videos", sound.videos);
         sound.animate_when_speaking = keys.boolean(LOOK, "animate-only-speaking").unwrap_or(false);
+        sound.accent = keys
+            .string(LOOK, "accent")
+            .ok()
+            .and_then(|c| parse_color(&c));
     }
     // Up to 0.6.2 the music's on/off was a file of its own.
     let old = dir.join("home-music-off");
@@ -160,13 +167,21 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_double(GROUP, "interface", sound.interface);
     keys.set_double(GROUP, "videos", sound.videos);
     keys.set_boolean(LOOK, "animate-only-speaking", sound.animate_when_speaking);
+    match sound.accent {
+        Some(accent) => keys.set_string(LOOK, "accent", &format!("#{accent:06x}")),
+        // Not there is fine.
+        None => {
+            let _ = keys.remove_key(LOOK, "accent");
+        }
+    }
     keys.save_to_file(&path)
 }
 
 // --------------------------------------------------------------- menu ----
 
-/// "Sons", for the header bars: the home page's music (on/off and volume),
-/// the interface sounds and the chat's videos. Changes apply at once.
+/// The gear, for the header bars: the home page's music (on/off and
+/// volume), the interface sounds, the chat's videos, the accent colour and
+/// animated pictures. Changes apply at once.
 pub(crate) fn sound_button() -> gtk::MenuButton {
     let current = sound();
     let content = gtk::Box::builder()
@@ -216,9 +231,45 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     when_speaking_label.set_hexpand(true);
     when_speaking_row.append(&when_speaking_label);
     when_speaking_row.append(&when_speaking);
-    let photos = section("Fotos");
-    photos.set_margin_top(10);
-    content.append(&photos);
+    let accent = gtk::ColorDialogButton::builder()
+        .dialog(&gtk::ColorDialog::builder().with_alpha(false).build())
+        .rgba(&rgba(current.accent.unwrap_or(DEFAULT_ACCENT)))
+        .valign(gtk::Align::Center)
+        .tooltip_text("Escolher a cor de destaque")
+        .build();
+    let default_accent = gtk::Button::builder()
+        .icon_name("edit-undo-symbolic")
+        .tooltip_text("Voltar ao laranja")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .sensitive(current.accent.is_some())
+        .build();
+    let accent_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let accent_label = label("Cor de destaque", &[]);
+    accent_label.set_hexpand(true);
+    accent_label.set_xalign(0.0);
+    accent_row.append(&accent_label);
+    accent_row.append(&default_accent);
+    accent_row.append(&accent);
+    accent.connect_rgba_notify(|button| {
+        let chosen = from_rgba(&button.rgba());
+        set_sound(SoundSettings {
+            // The orange itself is no choice: the stylesheet has it.
+            accent: (chosen != DEFAULT_ACCENT).then_some(chosen),
+            ..sound()
+        });
+    });
+    default_accent.connect_clicked(|_| {
+        set_sound(SoundSettings {
+            accent: None,
+            ..sound()
+        });
+    });
+
+    let look = section("Aparência");
+    look.set_margin_top(10);
+    content.append(&look);
+    content.append(&accent_row);
     content.append(&when_speaking_row);
     when_speaking.connect_active_notify(|switch| {
         set_sound(SoundSettings {
@@ -277,19 +328,37 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         interface.downgrade(),
         videos.downgrade(),
         when_speaking.downgrade(),
+        accent.downgrade(),
+        default_accent.downgrade(),
     );
     watch_sound(move |s| {
-        let (Some(on), Some(music), Some(interface), Some(videos), Some(when_speaking)) = (
+        let (
+            Some(on),
+            Some(music),
+            Some(interface),
+            Some(videos),
+            Some(when_speaking),
+            Some(accent),
+            Some(default_accent),
+        ) = (
             weak.0.upgrade(),
             weak.1.upgrade(),
             weak.2.upgrade(),
             weak.3.upgrade(),
             weak.4.upgrade(),
-        ) else {
+            weak.5.upgrade(),
+            weak.6.upgrade(),
+        )
+        else {
             return false;
         };
         on.set_active(s.music_on);
         when_speaking.set_active(s.animate_when_speaking);
+        let shown = s.accent.unwrap_or(DEFAULT_ACCENT);
+        if from_rgba(&accent.rgba()) != shown {
+            accent.set_rgba(&rgba(shown));
+        }
+        default_accent.set_sensitive(s.accent.is_some());
         for (scale, value) in [
             (music, s.music),
             (interface, s.interface),
@@ -305,7 +374,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     let popover = gtk::Popover::builder().child(&content).build();
     gtk::MenuButton::builder()
         .icon_name("preferences-system-symbolic")
-        .tooltip_text("Configurações: sons e fotos animadas")
+        .tooltip_text("Configurações: sons e aparência")
         .css_classes(["flat"])
         .popover(&popover)
         .build()

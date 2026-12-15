@@ -17,7 +17,7 @@ use harmony_media::session::VoiceEvent;
 use harmony_media::voice::Speaker;
 use harmony_protocol::{PeerId, ProfilePart, check_profile_image};
 
-use crate::widgets::{initial, label, paragraph, person_color};
+use crate::widgets::{initial, label, paragraph, person_color, readable, text_on};
 
 /// Shortest pause between frames: some GIFs say 0.
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
@@ -58,6 +58,8 @@ struct Face {
     speaking: bool,
     /// Avatars on screen; `true`: one of the sidebar's.
     avatars: Vec<(glib::WeakRef<gtk::Box>, bool)>,
+    /// Names in the chat, shown in the profile's colour.
+    names: Vec<glib::WeakRef<gtk::Widget>>,
 }
 
 impl Face {
@@ -121,9 +123,11 @@ fn make_avatar(who: Who, name: &str, size: i32, follows_voice: bool) -> gtk::Box
         }
         face.avatars.retain(|(w, _)| w.upgrade().is_some());
         face.avatars.push((root.downgrade(), follows_voice));
-        face.image(follows_voice)
+        (face.image(follows_voice), face.color)
     });
+    let (image, color) = image;
     show_avatar(&root, None, image.as_ref());
+    tint(&root, color);
     root
 }
 
@@ -144,18 +148,54 @@ fn show_avatar(root: &gtk::Box, name: Option<&str>, image: Option<&gdk::Paintabl
 }
 
 fn refresh(who: Who) {
-    let (name, avatars) = with_face(who, |face| {
+    let (name, color, avatars, names) = with_face(who, |face| {
         face.avatars.retain(|(w, _)| w.upgrade().is_some());
+        face.names.retain(|w| w.upgrade().is_some());
         (
             face.name.clone(),
+            face.color,
             face.avatars
                 .iter()
                 .filter_map(|(w, voice)| Some((w.upgrade()?, face.image(*voice))))
+                .collect::<Vec<_>>(),
+            face.names
+                .iter()
+                .filter_map(|w| w.upgrade())
                 .collect::<Vec<_>>(),
         )
     });
     for (root, image) in avatars {
         show_avatar(&root, Some(&name), image.as_ref());
+        tint(&root, color);
+    }
+    for name in names {
+        tint(&name, color);
+    }
+}
+
+/// Shows `who`'s name in `label` in their profile's colour, now and when
+/// it changes.
+pub(crate) fn tint_name(who: Who, label: &impl IsA<gtk::Widget>) {
+    let color = with_face(who, |face| {
+        face.names.retain(|w| w.upgrade().is_some());
+        face.names
+            .push(label.upcast_ref::<gtk::Widget>().downgrade());
+        face.color
+    });
+    tint(label, color);
+}
+
+/// Gives `widget` the class of `color`, or none (back to the room's
+/// palette, or the accent for us).
+fn tint(widget: &impl IsA<gtk::Widget>, color: Option<u32>) {
+    let wanted = color.map(color_class);
+    for class in widget.css_classes() {
+        if class.starts_with(TINT) && Some(class.as_str()) != wanted.as_deref() {
+            widget.remove_css_class(&class);
+        }
+    }
+    if let Some(class) = wanted {
+        widget.add_css_class(&class);
     }
 }
 
@@ -585,9 +625,14 @@ impl Cover {
 
 // ---------------------------------------------------------------- card ----
 
-/// The CSS class that tints a card with `color`, made the first time.
+/// Prefix of the classes `color_class` makes.
+const TINT: &str = "harmony-tint-";
+
+/// The CSS class that shows `color` on a card, an avatar (its background
+/// and the ring while speaking) and a name in the chat, made the first
+/// time. Above the stylesheet's priority: it wins over the room's palette.
 fn color_class(color: u32) -> String {
-    let class = format!("harmony-tint-{color:06x}");
+    let class = format!("{TINT}{color:06x}");
     COLORS.with_borrow_mut(|(provider, known)| {
         if !known.insert(color) {
             return;
@@ -599,7 +644,13 @@ fn color_class(color: u32) -> String {
                     ".harmony-tint-{c:06x}.harmony-profile-card {{ \
                        background-image: linear-gradient(to bottom, alpha(#{c:06x}, 0.38), alpha(#{c:06x}, 0.10)); \
                        border-color: alpha(#{c:06x}, 0.6); }}\n\
-                     .harmony-tint-{c:06x} .harmony-profile-banner {{ background-color: #{c:06x}; }}\n"
+                     .harmony-tint-{c:06x} .harmony-profile-banner {{ background-color: #{c:06x}; }}\n\
+                     .harmony-avatar.harmony-tint-{c:06x} {{ background-color: #{c:06x}; color: #{fg:06x}; }}\n\
+                     .harmony-avatar.speaking.harmony-tint-{c:06x} {{ \
+                       box-shadow: 0 0 0 2px #16171b, 0 0 0 4px #{light:06x}; }}\n\
+                     label.harmony-author.harmony-tint-{c:06x} {{ color: #{light:06x}; }}\n",
+                    fg = text_on(*c),
+                    light = readable(*c),
                 )
             })
             .collect();

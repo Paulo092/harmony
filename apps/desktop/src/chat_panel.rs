@@ -414,6 +414,7 @@ impl Inner {
         picture.set_valign(gtk::Align::Start);
         faces::opens_card(&picture, Who::from(author));
         faces::opens_card(&name_label, Who::from(author));
+        faces::tint_name(Who::from(author), &name_label);
         let block = row(14);
         block.append(&picture);
         block.append(&texts);

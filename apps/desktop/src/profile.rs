@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::gdk_pixbuf::{InterpType, Pixbuf};
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 use harmony_media::profile::Profile;
 use harmony_protocol::{
     ImageFormat, MAX_ANIMATION_FRAMES, MAX_BIO_CHARS, ProfileImageError, ProfilePart,
@@ -21,7 +21,7 @@ use harmony_protocol::{
 };
 
 use crate::faces::{self, Who};
-use crate::widgets::label;
+use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba};
 
 const GROUP: &str = "profile";
 /// Changes are kept and sent this long after the last one (typing).
@@ -168,13 +168,6 @@ fn save(profile: &Profile) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn parse_color(text: &str) -> Option<u32> {
-    let hex = text.strip_prefix('#')?;
-    (hex.len() == 6)
-        .then(|| u32::from_str_radix(hex, 16).ok())
-        .flatten()
 }
 
 // ------------------------------------------------------------ pictures ----
@@ -381,16 +374,6 @@ fn picture_row(
     (row, remove)
 }
 
-fn rgba(color: u32) -> gdk::RGBA {
-    let channel = |shift: u32| f32::from(((color >> shift) & 0xff) as u8) / 255.0;
-    gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0)
-}
-
-fn from_rgba(rgba: &gdk::RGBA) -> u32 {
-    let channel = |v: f32| u32::from((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    channel(rgba.red()) << 16 | channel(rgba.green()) << 8 | channel(rgba.blue())
-}
-
 /// The dialog that edits our profile; changes apply as they are made.
 pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
     let profile = current();
@@ -433,7 +416,7 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
 
     let color_button = gtk::ColorDialogButton::builder()
         .dialog(&gtk::ColorDialog::builder().with_alpha(false).build())
-        .rgba(&rgba(profile.color.unwrap_or(0xff7a1a)))
+        .rgba(&rgba(profile.color.unwrap_or(DEFAULT_ACCENT)))
         .valign(gtk::Align::Center)
         .build();
     let no_color = gtk::Button::builder()
@@ -452,7 +435,10 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
         profile.color = None;
         set(profile);
     });
-    let color_row = adw::ActionRow::builder().title("Cor do cartão").build();
+    let color_row = adw::ActionRow::builder()
+        .title("Sua cor")
+        .subtitle("No cartão, no seu nome no chat e no contorno quando você fala")
+        .build();
     color_row.add_suffix(&color_button);
     color_row.add_suffix(&no_color);
     let colors = adw::PreferencesGroup::builder().title("Cor").build();
@@ -590,13 +576,5 @@ mod tests {
     #[test]
     fn refuses_what_is_not_a_picture() {
         assert!(prepare(ProfilePart::Avatar, b"%PDF-1.7").is_err());
-    }
-
-    #[test]
-    fn colors_round_trip() {
-        assert_eq!(from_rgba(&rgba(0x3dd68c)), 0x3dd68c);
-        assert_eq!(parse_color("#ff7a1a"), Some(0xff7a1a));
-        assert_eq!(parse_color("ff7a1a"), None);
-        assert_eq!(parse_color("#ff7a1"), None);
     }
 }
