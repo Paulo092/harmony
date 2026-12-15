@@ -8,6 +8,8 @@
 //! background, colour) when there is one. `HOLO_CARD_SHOTS=<dir>` saves a
 //! few pictures there and quits.
 
+// Not everything of the app's card is used here.
+#[allow(dead_code)]
 #[path = "../src/card.rs"]
 mod card;
 

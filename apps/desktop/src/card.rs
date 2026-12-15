@@ -17,9 +17,9 @@ use harmony_protocol::Holo;
 use crate::widgets::{DEFAULT_ACCENT, mix, text_on};
 
 const CARD_W: f32 = 300.0;
-const CARD_H: f32 = 420.0;
+pub(crate) const CARD_H: f32 = 420.0;
 /// Room around the card for its tilt and shadow.
-const MARGIN: f32 = 40.0;
+pub(crate) const MARGIN: f32 = 40.0;
 const RADIUS: f32 = 16.0;
 /// Degrees at the card's edge.
 const MAX_TILT: f32 = 16.0;
@@ -68,6 +68,16 @@ mod imp {
         pub tilt: Cell<(f32, f32)>,
         pub target: Cell<(f32, f32)>,
         pub easing: Cell<bool>,
+        /// Moves a little by itself, so the shine passes over it.
+        pub sway: Cell<bool>,
+        pub sway_tick: RefCell<Option<gtk::TickCallbackId>>,
+        pub sway_start: Cell<Option<i64>>,
+        /// The mouse is over it: the mouse tilts it, not the sway.
+        pub hover: Cell<bool>,
+        /// 0 to 1: how much darker (the shelf's cards beside the front
+        /// one). Painted on the card: making it see-through under a 3D
+        /// tilt draws it torn in GTK 4.24.
+        pub dim: Cell<f32>,
     }
 
     #[glib::object_subclass]
@@ -86,6 +96,18 @@ mod imp {
     }
 
     impl WidgetImpl for HoloCard {
+        fn map(&self) {
+            self.parent_map();
+            self.obj().follow_sway();
+        }
+
+        fn unmap(&self) {
+            if let Some(id) = self.sway_tick.take() {
+                id.remove();
+            }
+            self.parent_unmap();
+        }
+
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             let side = match orientation {
                 gtk::Orientation::Horizontal => CARD_W,
@@ -120,6 +142,7 @@ impl HoloCard {
             let card = card.downgrade();
             move |_, x, y| {
                 if let Some(card) = card.upgrade() {
+                    card.imp().hover.set(true);
                     let w = f64::from(card.width().max(1));
                     let h = f64::from(card.height().max(1));
                     let to = |v: f64, size: f64| ((v / size) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
@@ -131,12 +154,52 @@ impl HoloCard {
             let card = card.downgrade();
             move |_| {
                 if let Some(card) = card.upgrade() {
+                    card.imp().hover.set(false);
                     card.aim((0.0, 0.0));
                 }
             }
         });
         card.add_controller(motion);
         card
+    }
+
+    /// Makes the card darker, 0 (not at all) to 1 (black).
+    pub(crate) fn set_dim(&self, dim: f32) {
+        if self.imp().dim.replace(dim) != dim {
+            self.queue_draw();
+        }
+    }
+
+    /// Lets the card move a little by itself while on screen.
+    pub(crate) fn set_sway(&self, sway: bool) {
+        self.imp().sway.set(sway);
+        if !sway && let Some(id) = self.imp().sway_tick.take() {
+            id.remove();
+        }
+        self.follow_sway();
+    }
+
+    fn follow_sway(&self) {
+        let imp = self.imp();
+        if !imp.sway.get() || !self.is_mapped() || imp.sway_tick.borrow().is_some() {
+            return;
+        }
+        let id = self.add_tick_callback(|card, clock| {
+            let imp = card.imp();
+            if imp.hover.get() || imp.easing.get() {
+                return glib::ControlFlow::Continue;
+            }
+            let now = clock.frame_time();
+            let start = imp.sway_start.get().unwrap_or(now);
+            imp.sway_start.set(Some(start));
+            let t = (now - start) as f32 / 1_000_000.0;
+            let tilt = ((t * 0.8).sin() * 0.55, (t * 0.6).cos() * 0.35);
+            imp.tilt.set(tilt);
+            imp.target.set(tilt);
+            card.queue_draw();
+            glib::ControlFlow::Continue
+        });
+        imp.sway_tick.replace(Some(id));
     }
 
     pub(crate) fn set_look(&self, look: Look) {
@@ -299,6 +362,12 @@ impl HoloCard {
         snapshot.pop();
         let frame = alpha(color, 1.0);
         snapshot.append_border(&rounded, &[5.0; 4], &[frame, frame, frame, frame]);
+        let dim = self.imp().dim.get();
+        if dim > 0.0 {
+            snapshot.push_rounded_clip(&rounded);
+            snapshot.append_color(&alpha(0x000000, dim.min(1.0)), &card);
+            snapshot.pop();
+        }
     }
 
     /// Background, picture, band, number, name and place.

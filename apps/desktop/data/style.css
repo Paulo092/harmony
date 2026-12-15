@@ -254,3 +254,26 @@ button.harmony-card-button image {
   text-shadow: 0 1px 2px alpha(black, 0.6);
 }
 button.harmony-card-button:hover { box-shadow: 0 2px 14px alpha(white, 0.25); }
+.harmony-new-badge {
+  background-image: linear-gradient(110deg, #ff4d6d, #ffd23f, #3dd68c, #3ec8ff, #7a6dff);
+  color: #17181c;
+  font-weight: 800;
+  font-size: 0.8em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  box-shadow: 0 1px 6px alpha(black, 0.4);
+}
+.harmony-card-slot {
+  border: 2px dashed alpha(white, 0.22);
+  border-radius: 14px;
+  background-color: alpha(white, 0.03);
+}
+.harmony-card-slot label { font-size: 32px; font-weight: 800; color: alpha(white, 0.3); }
+.harmony-collection toolbarview,
+.harmony-collection scrolledwindow,
+.harmony-collection headerbar { background: none; box-shadow: none; }
+button.harmony-danger-flat { color: @error_color; }
+button.harmony-shelf-arrow { min-width: 40px; min-height: 40px; }
+.harmony-collection flowboxchild,
+.harmony-collection flowboxchild:hover,
+.harmony-collection flowboxchild:focus { background: none; padding: 0; outline: none; }

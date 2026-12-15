@@ -4,6 +4,8 @@
 //! it follows their latest profile, and goes away when they stop letting
 //! it be kept or when we take it out.
 //!
+//! Shown by [`crate::collection_view`].
+//!
 //! Kept in `$XDG_DATA_HOME/harmony/cards/`: `cards.ini` (a group per card
 //! id) and `pictures/<sha256>`, shared by the cards that use it.
 
@@ -12,16 +14,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use adw::prelude::*;
 use gtk::glib;
 use harmony_media::profile::{Profile, sha256};
 use harmony_protocol::{
     Holo, MAX_CARD_NUMBER, PeerId, ProfilePart, check_profile_image, clean_bio, valid_card_id,
 };
 
-use crate::card::{HoloCard, Look};
 use crate::faces::{self, Who};
-use crate::widgets::{label, paragraph};
 
 /// Someone's card, as last seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +34,26 @@ pub(crate) struct Collected {
     /// Counts up as cards come in: the order we met them.
     order: u64,
     /// Seconds since 1970, the first time.
-    met: u64,
+    pub(crate) met: u64,
+    /// Looked at in the collection since it came in ("Novo" until then).
+    pub(crate) seen: bool,
     avatar: Option<String>,
     banner: Option<String>,
+}
+
+impl Collected {
+    pub(crate) fn avatar(&self) -> Option<glib::Bytes> {
+        picture(&self.avatar, ProfilePart::Avatar)
+    }
+
+    pub(crate) fn banner(&self) -> Option<glib::Bytes> {
+        picture(&self.banner, ProfilePart::Banner)
+    }
+
+    /// The pictures' hashes, to know when they changed.
+    pub(crate) fn pictures(&self) -> (Option<&str>, Option<&str>) {
+        (self.avatar.as_deref(), self.banner.as_deref())
+    }
 }
 
 thread_local! {
@@ -116,6 +132,7 @@ fn merge(
             None => cards.iter().map(|c| c.order).max().unwrap_or(0) + 1,
         },
         met: old.map_or(now, |i| cards[i].met),
+        seen: old.is_some_and(|i| cards[i].seen),
         avatar,
         banner,
     };
@@ -140,6 +157,20 @@ pub(crate) fn forget(id: &str) {
         cards.len() != before
     });
     if removed {
+        save();
+    }
+}
+
+/// The card `id` was looked at: no longer "Novo".
+pub(crate) fn see(id: &str) {
+    let changed = with_cards(|cards| {
+        cards
+            .iter_mut()
+            .find(|c| c.id == id && !c.seen)
+            .map(|c| c.seen = true)
+            .is_some()
+    });
+    if changed {
         save();
     }
 }
@@ -233,6 +264,7 @@ fn load() -> Vec<Collected> {
             holo: text(&id, "holo").map_or_else(Holo::default, |h| Holo::from_name(&h)),
             order: keys.uint64(&id, "order").unwrap_or(0),
             met: keys.uint64(&id, "met").unwrap_or(0),
+            seen: keys.boolean(&id, "seen").unwrap_or(true),
             avatar: text(&id, "avatar").filter(|s| is_sha256(s)),
             banner: text(&id, "banner").filter(|s| is_sha256(s)),
             id,
@@ -260,6 +292,7 @@ fn save() {
             keys.set_string(&c.id, "holo", c.holo.as_str());
             keys.set_uint64(&c.id, "order", c.order);
             keys.set_uint64(&c.id, "met", c.met);
+            keys.set_boolean(&c.id, "seen", c.seen);
             for (key, sha) in [("avatar", &c.avatar), ("banner", &c.banner)] {
                 if let Some(sha) = sha {
                     keys.set_string(&c.id, key, sha);
@@ -297,170 +330,6 @@ fn save() {
     }
 }
 
-// ------------------------------------------------------------------ ui ----
-
-/// A kept card as it shows, its pictures decoded in the background.
-fn card_widget(card: &Collected, place: Option<(usize, usize)>, scale: f32) -> HoloCard {
-    let look = Look {
-        name: card.name.clone(),
-        color: card.color,
-        number: card.number,
-        holo: card.holo,
-        art: None,
-        backdrop: None,
-        place,
-    };
-    let widget = HoloCard::new(look.clone(), scale);
-    let avatar = picture(&card.avatar, ProfilePart::Avatar);
-    let banner = picture(&card.banner, ProfilePart::Banner);
-    if avatar.is_some() || banner.is_some() {
-        let weak = widget.downgrade();
-        glib::spawn_future_local(async move {
-            let art = match avatar {
-                Some(bytes) => faces::picture(ProfilePart::Avatar, bytes).await,
-                None => None,
-            };
-            let backdrop = match banner {
-                Some(bytes) => faces::picture(ProfilePart::Banner, bytes).await,
-                None => None,
-            };
-            if let Some(widget) = weak.upgrade() {
-                widget.set_look(Look {
-                    art,
-                    backdrop,
-                    ..look
-                });
-            }
-        });
-    }
-    widget
-}
-
-/// The collection's dialog: a grid of the cards; a click shows one large.
-pub(crate) fn dialog(parent: &impl IsA<gtk::Widget>) {
-    let dialog = adw::Dialog::builder()
-        .title("Coleção")
-        .content_width(760)
-        .content_height(640)
-        .build();
-    let nav = adw::NavigationView::new();
-    let grid_page = adw::NavigationPage::builder().title("Coleção").build();
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    grid_page.set_child(Some(&view));
-    nav.add(&grid_page);
-    dialog.set_child(Some(&nav));
-    fill(&view, &nav);
-    dialog.present(Some(parent));
-}
-
-/// The grid, or a word when there is nothing yet.
-fn fill(view: &adw::ToolbarView, nav: &adw::NavigationView) {
-    let cards = all();
-    if cards.is_empty() {
-        let empty = adw::StatusPage::builder()
-            .icon_name("view-grid-symbolic")
-            .title("Nenhum cartão ainda")
-            .description(
-                "Quando você está numa sala com alguém, o cartão da pessoa vem \
-                 para cá. Cada um escolhe o seu em “Editar perfil”.",
-            )
-            .build();
-        view.set_content(Some(&empty));
-        return;
-    }
-    let grid = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .homogeneous(true)
-        .max_children_per_line(6)
-        .column_spacing(4)
-        .row_spacing(4)
-        .margin_top(12)
-        .margin_bottom(12)
-        .margin_start(12)
-        .margin_end(12)
-        .valign(gtk::Align::Start)
-        .build();
-    let total = cards.len();
-    for (i, card) in cards.into_iter().enumerate() {
-        let place = (i + 1, total);
-        let widget = card_widget(&card, Some(place), 0.5);
-        widget.set_cursor_from_name(Some("pointer"));
-        widget.set_tooltip_text(Some(&card.name));
-        let click = gtk::GestureClick::new();
-        click.connect_released({
-            let (view, nav) = (view.clone(), nav.clone());
-            move |_, _, _, _| show_one(&card, place, &view, &nav)
-        });
-        widget.add_controller(click);
-        grid.append(&widget);
-    }
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&grid)
-        .build();
-    view.set_content(Some(&scroll));
-}
-
-/// One card, large, with what the person wrote and a way to take it out.
-fn show_one(
-    card: &Collected,
-    place: (usize, usize),
-    grid_view: &adw::ToolbarView,
-    nav: &adw::NavigationView,
-) {
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(8)
-        .halign(gtk::Align::Center)
-        .margin_bottom(24)
-        .build();
-    content.append(&card_widget(card, Some(place), 1.0));
-    if !card.bio.is_empty() {
-        let bio = paragraph(&card.bio, &["harmony-profile-bio"]);
-        bio.set_max_width_chars(40);
-        bio.set_justify(gtk::Justification::Center);
-        content.append(&bio);
-    }
-    if let Some(date) = glib::DateTime::from_unix_local(i64::try_from(card.met).unwrap_or(0))
-        .ok()
-        .and_then(|d| d.format("%d/%m/%Y").ok())
-        .filter(|_| card.met > 0)
-    {
-        content.append(&label(
-            &format!("Na coleção desde {date}"),
-            &["harmony-muted", "harmony-small"],
-        ));
-    }
-    let remove = gtk::Button::builder()
-        .label("Tirar da coleção")
-        .halign(gtk::Align::Center)
-        .margin_top(8)
-        .css_classes(["destructive-action"])
-        .build();
-    content.append(&remove);
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .child(&content)
-        .build();
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    view.set_content(Some(&scroll));
-    let page = adw::NavigationPage::builder()
-        .title(card.name.as_str())
-        .child(&view)
-        .build();
-    remove.connect_clicked({
-        let (id, grid_view, nav) = (card.id.clone(), grid_view.clone(), nav.clone());
-        move |_| {
-            forget(&id);
-            fill(&grid_view, &nav);
-            nav.pop();
-        }
-    });
-    nav.push(&page);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +364,8 @@ mod tests {
             (true, true)
         );
         assert_eq!((cards[0].order, cards[0].met), (1, 100));
+        assert!(!cards[0].seen);
+        cards[0].seen = true;
         assert_eq!(cards[0].avatar, None);
         // The picture came.
         profile.avatar = Some(gif.clone());
@@ -517,6 +388,7 @@ mod tests {
         );
         assert_eq!(cards[0].avatar, None);
         assert_eq!(cards[0].met, 100);
+        assert!(cards[0].seen, "an update keeps it seen");
         // Someone else comes after.
         let bia = card("b2");
         let other = Profile {

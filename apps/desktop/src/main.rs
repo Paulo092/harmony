@@ -10,6 +10,7 @@ mod card;
 mod chat_panel;
 mod clip_view;
 mod collection;
+mod collection_view;
 mod faces;
 mod logfile;
 mod profile;
