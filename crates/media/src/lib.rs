@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod music;
 mod peer;
 pub mod profile;
+pub mod rate;
 pub mod receiver;
 pub mod sender;
 pub mod session;
@@ -68,6 +69,11 @@ pub enum MediaError {
 
 pub fn init() -> Result<(), MediaError> {
     gst::init()?;
+    // `rtpgccbwe`, for the video rate (`rate`). Without it the rate stays
+    // fixed, as before; a system copy of the same plugin also does.
+    if let Err(err) = gstrsrtp::plugin_register_static() {
+        tracing::warn!("cannot register the Rust RTP plugin: {err}");
+    }
     receiver::preload_decoder();
     Ok(())
 }

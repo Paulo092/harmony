@@ -6,7 +6,9 @@
 //! Video goes to `autovideosink` unless the caller supplies a sink (the
 //! desktop app passes `gtk4paintablesink`).
 
-use std::sync::Mutex;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use gst::prelude::*;
 use gst_webrtc::WebRTCSDPType;
@@ -17,6 +19,7 @@ use harmony_protocol::{PeerId, ServerMessage};
 
 use crate::ice::WebrtcIce;
 use crate::peer::Route;
+use crate::rate::{TWCC_URI, twcc_caps_field};
 use crate::util::{make, make_with};
 use crate::{MediaError, PeerEvents, peer};
 
@@ -52,6 +55,8 @@ pub struct Receiver {
     signaling: SignalingSender,
     /// The caller's video sink, handed back by [`Receiver::stop`].
     video_sink: Option<gst::Element>,
+    /// The sharer's offer has TWCC (from 1.2): only then does our answer.
+    twcc_offered: Arc<AtomicBool>,
 }
 
 impl Receiver {
@@ -67,7 +72,8 @@ impl Receiver {
         // The transmission's `pipewiresink` would otherwise become the clock,
         // and it only advances while sound plays.
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
-        let webrtc = make_webrtcbin(config.latency_ms, ice)?;
+        let twcc_offered = Arc::new(AtomicBool::new(false));
+        let webrtc = make_webrtcbin(config.latency_ms, ice, twcc_offered.clone())?;
         pipeline.add(&webrtc)?;
         let route = Route {
             peer: sharer,
@@ -94,6 +100,7 @@ impl Receiver {
             sharer,
             signaling,
             video_sink: config.video_sink.clone(),
+            twcc_offered,
         })
     }
 
@@ -136,6 +143,9 @@ impl Receiver {
             ServerMessage::Offer { from, sdp, stream }
                 if *from == self.sharer && *stream == ours =>
             {
+                // Read while the offer is applied (`on-new-transceiver`).
+                self.twcc_offered
+                    .store(sdp.contains(TWCC_URI), Ordering::Relaxed);
                 peer::set_remote_and_wait(&self.webrtc, WebRTCSDPType::Offer, sdp)?;
                 peer::create_description(
                     &self.webrtc,
@@ -169,7 +179,11 @@ impl Drop for Receiver {
     }
 }
 
-fn make_webrtcbin(latency_ms: u32, ice: &WebrtcIce) -> Result<gst::Element, MediaError> {
+fn make_webrtcbin(
+    latency_ms: u32,
+    ice: &WebrtcIce,
+    twcc_offered: Arc<AtomicBool>,
+) -> Result<gst::Element, MediaError> {
     let webrtc = make_with(
         "webrtcbin",
         &[
@@ -180,12 +194,28 @@ fn make_webrtcbin(latency_ms: u32, ice: &WebrtcIce) -> Result<gst::Element, Medi
     ice.apply(&webrtc);
     // Ask for lost packets again (NACK, retransmitted over RTX) on whatever
     // the sharer offers; it only happens where the offer allows it (video).
-    webrtc.connect("on-new-transceiver", false, |args| {
+    // And take TWCC when offered, so the sharer can measure our network
+    // (`rate`): `webrtcbin` only answers the header extensions its codec
+    // preferences list. An offer without it (Harmony up to 1.1) gets no
+    // preferences: an answer may not add an extension.
+    let preferences = gst::Caps::from_str(&format!(
+        "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000{twcc};\
+         application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000{twcc}",
+        twcc = twcc_caps_field()
+    ))
+    .ok();
+    webrtc.connect("on-new-transceiver", false, move |args| {
         if let Some(Ok(transceiver)) = args
             .get(1)
             .map(|v| v.get::<gst_webrtc::WebRTCRTPTransceiver>())
         {
             transceiver.set_property("do-nack", true);
+            if let Some(preferences) = preferences
+                .as_ref()
+                .filter(|_| twcc_offered.load(Ordering::Relaxed))
+            {
+                transceiver.set_property("codec-preferences", preferences);
+            }
         }
         None
     });

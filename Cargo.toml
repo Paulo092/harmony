@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/protocol", "crates/capture", "crates/audio-patchbay", "crates/media", "apps/signaling", "apps/desktop"]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.92"
@@ -28,6 +28,9 @@ getrandom = { version = "0.3", features = ["std"] }
 # Statically linked gtk4paintablesink: no distro package needed (Ubuntu 24.04
 # has none we could confirm).
 gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
+# Statically linked `rtpgccbwe` (the congestion control the video rate
+# follows): not packaged for Ubuntu 24.04 nor in Arch's GStreamer packages.
+gst-plugin-rtp = { version = "0.15", default-features = false }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 hmac = "0.12"
 # prctl(PR_SET_PDEATHSIG) for the app's helper processes.

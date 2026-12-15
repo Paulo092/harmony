@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 gstreamer.workspace = true
+gst-plugin-rtp.workspace = true
 gstreamer-sdp.workspace = true
 gstreamer-webrtc.workspace = true
 thiserror.workspace = true

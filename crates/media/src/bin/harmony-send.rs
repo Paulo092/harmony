@@ -23,6 +23,8 @@ enum Source {
     Portal,
     X11,
     Test,
+    /// Noise at the full rate: for testing the rate on a limited network.
+    TestNoise,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -102,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
     let use_portal = match args.source {
         Source::Portal => true,
         Source::Auto => SessionKind::detect() != SessionKind::X11,
-        Source::X11 | Source::Test => false,
+        Source::X11 | Source::Test | Source::TestNoise => false,
     };
     // Kept alive for the whole run: dropping it ends the screencast.
     let portal = if use_portal {
@@ -125,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
             size: p.size(),
         },
         (None, Source::Test) => VideoSource::Test,
+        (None, Source::TestNoise) => VideoSource::TestNoise,
         (None, _) => VideoSource::X11,
     };
     // Kept alive for the whole run: dropping it removes the virtual source.

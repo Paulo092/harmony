@@ -15,7 +15,9 @@
 //! One encoder for everyone: the cost of sharing does not grow with the
 //! watchers, and no encoder is torn down while the transmission runs
 //! (destroying one NVENC session while another encoded crashed the NVIDIA
-//! driver). The valves stop the encoders while nobody watches.
+//! driver). The valves stop the encoders while nobody watches. Each
+//! watcher's `webrtcbin` measures their network (`rtpgccbwe`), and the
+//! video rate follows the weakest (see [`crate::rate`]).
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
@@ -30,6 +32,7 @@ use harmony_protocol::{PeerId, ServerMessage};
 use crate::encoder::H264Encoder;
 use crate::ice::WebrtcIce;
 use crate::peer::Route;
+use crate::rate::{RateControl, twcc_caps_field};
 use crate::util::{capsfilter, discard, make, make_with, remove_bin};
 use crate::{MediaError, PeerEvents, peer};
 
@@ -49,6 +52,9 @@ pub enum VideoSource {
     X11,
     /// Moving test pattern, for development.
     Test,
+    /// Noise, which no encoder can compress: always the full rate, for
+    /// network tests (the rate following the network, [`crate::rate`]).
+    TestNoise,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +115,7 @@ pub struct Sender {
     audio: Option<Shared>,
     link: SenderLink,
     watchers: HashMap<PeerId, Watcher>,
+    rate: RateControl,
 }
 
 impl Sender {
@@ -119,12 +126,14 @@ impl Sender {
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         let video = build_video(&pipeline, config)?;
         let audio = build_audio(&pipeline, &config.audio)?;
+        let rate = RateControl::new(&video.encoder, config.bitrate_kbps);
         Ok(Self {
             pipeline,
             video,
             audio,
             link,
             watchers: HashMap::new(),
+            rate,
         })
     }
 
@@ -223,6 +232,12 @@ impl Sender {
         let bin = gst::Bin::with_name(&format!("watcher-{peer_id}"));
         let webrtc = make_with("webrtcbin", &[("bundle-policy", "max-bundle")])?;
         self.link.ice.apply(&webrtc);
+        // Their network's estimate, on the way out (before the RTP
+        // session, which feeds it the watcher's TWCC reports).
+        let rate = self.rate.clone();
+        webrtc.connect("request-aux-sender", false, move |_| {
+            Some(rate.estimator(peer_id).to_value())
+        });
         bin.add(&webrtc)?;
 
         add_branch(&bin, &webrtc, &[rtp_queue()?], "video")?;
@@ -292,6 +307,7 @@ impl Sender {
             return;
         };
         tracing::info!(peer = %peer_id, "stops watching");
+        self.rate.forget(peer_id);
         remove_bin(watcher.bin, watcher.tee_pads);
         self.update_valves();
     }
@@ -327,6 +343,9 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
         VideoSource::Test => {
             make_with("videotestsrc", &[("is-live", "true"), ("pattern", "ball")])?
         }
+        VideoSource::TestNoise => {
+            make_with("videotestsrc", &[("is-live", "true"), ("pattern", "snow")])?
+        }
     };
     src.set_property("name", SCREEN_SOURCE);
     let caps = capsfilter(&format!(
@@ -358,7 +377,8 @@ fn build_video(pipeline: &gst::Pipeline, config: &SenderConfig) -> Result<Shared
             ],
         )?,
         capsfilter(&format!(
-            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload={VIDEO_PT}"
+            "application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload={VIDEO_PT}{}",
+            twcc_caps_field()
         ))?,
         tee.clone(),
     ]);
@@ -427,7 +447,8 @@ fn build_audio(
         capsfilter(&format!(
             "application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload={AUDIO_PT},\
              encoding-params=(string)2,stereo=(string)1,sprop-stereo=(string)1,\
-             maxaveragebitrate=(string)128000"
+             maxaveragebitrate=(string)128000{}",
+            twcc_caps_field()
         ))?,
         tee.clone(),
     ];
