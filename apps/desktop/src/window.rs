@@ -50,6 +50,9 @@ pub fn build(app: &adw::Application, link: Option<String>) {
     let nav = adw::NavigationView::new();
     let toasts = adw::ToastOverlay::new();
     toasts.set_child(Some(&nav));
+    // Over everything: where a card shows large (`card::spotlight`).
+    let stage = gtk::Overlay::builder().child(&toasts).build();
+    crate::card::set_stage(&stage, &toasts);
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Harmony")
@@ -57,7 +60,7 @@ pub fn build(app: &adw::Application, link: Option<String>) {
         .default_height(760)
         .width_request(360)
         .height_request(360)
-        .content(&toasts)
+        .content(&stage)
         .build();
     let ui = Ui {
         window: window.clone(),

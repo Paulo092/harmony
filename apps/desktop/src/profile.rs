@@ -21,6 +21,7 @@ use harmony_protocol::{
     valid_card_id,
 };
 
+use crate::card::HoloCard;
 use crate::faces::{self, Who};
 use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba};
 
@@ -494,7 +495,7 @@ fn card_settings(profile: &Profile) -> adw::PreferencesGroup {
 
     let group = adw::PreferencesGroup::builder()
         .title("Cartão")
-        .description("Passe o mouse sobre o cartão acima para ver o brilho.")
+        .description("Passe o mouse sobre o cartão para ver o brilho. Na sala, quem abre o seu perfil vê o botão “Ver cartão”.")
         .build();
     group.add(&with_number);
     group.add(&holo);
@@ -516,7 +517,9 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
         .halign(gtk::Align::Center)
         .css_classes(["harmony-profile-preview"])
         .build();
-    preview.append(&faces::card(Who::Me));
+    preview.append(&faces::card(Who::Me, false));
+    let card_preview = HoloCard::new(faces::look(Who::Me).unwrap_or_default(), 0.85);
+    card_preview.set_halign(gtk::Align::Center);
 
     let (avatar_row, avatar_remove) = picture_row(
         &dialog,
@@ -617,17 +620,33 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
         .build();
     about.add(&bio_box);
 
+    // Two tabs: the profile, as everyone sees it in the room, and the
+    // card, shown large from it.
     let page = adw::PreferencesPage::new();
     let top = adw::PreferencesGroup::new();
     top.add(&preview);
     page.add(&top);
     page.add(&pictures);
     page.add(&colors);
-    page.add(&card_group);
     page.add(&about);
-    toasts.set_child(Some(&page));
+    let card_page = adw::PreferencesPage::new();
+    let card_top = adw::PreferencesGroup::new();
+    card_top.add(&card_preview);
+    card_page.add(&card_top);
+    card_page.add(&card_group);
+    let stack = adw::ViewStack::new();
+    stack.add_titled_with_icon(&page, Some("profile"), "Perfil", "avatar-default-symbolic");
+    stack.add_titled_with_icon(&card_page, Some("card"), "Cartão", "starred-symbolic");
+    toasts.set_child(Some(&stack));
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(
+        &adw::ViewSwitcher::builder()
+            .stack(&stack)
+            .policy(adw::ViewSwitcherPolicy::Wide)
+            .build(),
+    ));
     let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
+    view.add_top_bar(&header);
     view.set_content(Some(&toasts));
     dialog.set_child(Some(&view));
 
@@ -652,7 +671,10 @@ pub(crate) fn editor(parent: &impl IsA<gtk::Widget>) {
             while let Some(child) = preview.first_child() {
                 preview.remove(&child);
             }
-            preview.append(&faces::card(Who::Me));
+            preview.append(&faces::card(Who::Me, false));
+            if let Some(look) = faces::look(Who::Me) {
+                card_preview.set_look(look);
+            }
             true
         }
     };

@@ -114,6 +114,14 @@ fn controls(card: &HoloCard) -> gtk::Box {
     });
     column.append(&heading("Número"));
     column.append(&number);
+    // The button of the room's profile, which shows the card large.
+    let look = card.look();
+    let view = card::view_button(look.holo, look.color, {
+        let card = card.downgrade();
+        move || card.upgrade().map(|c| c.look())
+    });
+    view.set_margin_top(12);
+    column.append(&view);
     column
 }
 
@@ -121,6 +129,8 @@ fn controls(card: &HoloCard) -> gtk::Box {
 /// screen; then quits.
 fn take_shots(window: &adw::ApplicationWindow, card: &HoloCard, dir: PathBuf) {
     let (window, card) = (window.clone(), card.clone());
+    // Made now: a widget's picture is empty the moment it is made.
+    let whole = gtk::WidgetPaintable::new(window.content().as_ref());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         let shots = [
             ("1-arco-iris-parado", Holo::Rainbow, (0.0, 0.0)),
@@ -149,7 +159,42 @@ fn take_shots(window: &adw::ApplicationWindow, card: &HoloCard, dir: PathBuf) {
                 eprintln!("{}: {err}", path.display());
             }
         }
-        window.close();
+        // The whole window, then with the card shown large.
+        let save_window = {
+            let window = window.clone();
+            move |name: &str| {
+                let paintable = &whole;
+                let (w, h) = (window.width(), window.height());
+                let snapshot = gtk::Snapshot::new();
+                paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+                let (Some(node), Some(renderer)) = (snapshot.to_node(), renderer.as_ref()) else {
+                    eprintln!("{name}: nothing to save");
+                    return;
+                };
+                let viewport = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                let path = dir.join(format!("{name}.png"));
+                if let Err(err) = renderer
+                    .render_texture(&node, Some(&viewport))
+                    .save_to_png(&path)
+                {
+                    eprintln!("{}: {err}", path.display());
+                }
+            }
+        };
+        save_window("7-janela");
+        let big = card::spotlight(card.look());
+        glib::timeout_add_local_once(Duration::from_millis(800), move || {
+            save_window("8-destaque");
+            // Tilted, as under the mouse.
+            if let Some(big) = &big {
+                big.draw_tilted(&gtk::Snapshot::new(), (-0.6, -0.7));
+                big.queue_draw();
+            }
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                save_window("9-destaque-inclinado");
+                window.close();
+            });
+        });
     });
 }
 
@@ -159,6 +204,16 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_activate(|app| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        // The app's style, for the button.
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("../data/style.css"));
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
         let name = glib::real_name().to_string_lossy().into_owned();
         let name = if name.is_empty() || name == "Unknown" {
             glib::user_name().to_string_lossy().into_owned()
@@ -175,7 +230,11 @@ fn main() -> glib::ExitCode {
                 backdrop: picture("banner"),
                 place: Some((3, 12)),
             },
-            1.0,
+            // `HOLO_CARD_SCALE`: another size (the spotlight's goes to 1.3).
+            std::env::var("HOLO_CARD_SCALE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.0),
         );
         let content = gtk::Box::builder()
             .spacing(24)
@@ -189,10 +248,12 @@ fn main() -> glib::ExitCode {
         let view = adw::ToolbarView::new();
         view.add_top_bar(&adw::HeaderBar::new());
         view.set_content(Some(&content));
+        let stage = gtk::Overlay::builder().child(&view).build();
+        card::set_stage(&stage, &view);
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Cartão colecionável")
-            .content(&view)
+            .content(&stage)
             .build();
         window.present();
         if let Some(dir) = std::env::var_os("HOLO_CARD_SHOTS") {

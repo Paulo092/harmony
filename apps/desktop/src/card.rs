@@ -210,9 +210,7 @@ impl HoloCard {
 
     fn draw(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let look = imp.look.borrow();
         let (px, py) = imp.tilt.get();
-        let color = look.color.unwrap_or(DEFAULT_ACCENT);
         let card = graphene::Rect::new(0.0, 0.0, CARD_W, CARD_H);
         let rounded = gsk::RoundedRect::from_rect(card, RADIUS);
 
@@ -226,18 +224,46 @@ impl HoloCard {
         // Drawn without a graphics card (GSK_RENDERER=cairo, or no GL),
         // GTK cannot draw 3D and paints the card pink: it stays flat there,
         // and only the shine follows the mouse.
-        let flat = self
-            .native()
-            .and_then(|n| n.renderer())
-            .is_some_and(|r| r.is::<gsk::CairoRenderer>());
+        let renderer = self.native().and_then(|n| n.renderer());
+        let flat = renderer
+            .as_ref()
+            .is_none_or(|r| r.is::<gsk::CairoRenderer>());
         if !flat {
             snapshot.perspective(DEPTH);
             snapshot.rotate_3d(py * MAX_TILT, &graphene::Vec3::x_axis());
             snapshot.rotate_3d(-px * MAX_TILT, &graphene::Vec3::y_axis());
         }
         snapshot.translate(&graphene::Point::new(-CARD_W / 2.0, -CARD_H / 2.0));
-
         snapshot.append_outset_shadow(&rounded, &alpha(0x000000, 0.55), 0.0, 14.0, 0.0, 28.0);
+        // Tilted in 3D, the card goes as one picture: GTK cuts pieces of
+        // what has clips inside (corners, frame, blends) under a
+        // perspective in a window (seen with Vulkan and GL, GTK 4.24).
+        match renderer.filter(|_| !flat) {
+            Some(renderer) => {
+                let density = scale * self.scale_factor() as f32;
+                let picture = gtk::Snapshot::new();
+                picture.scale(density, density);
+                self.draw_flat(&picture);
+                if let Some(node) = picture.to_node() {
+                    let viewport =
+                        graphene::Rect::new(0.0, 0.0, CARD_W * density, CARD_H * density);
+                    snapshot
+                        .append_texture(&renderer.render_texture(&node, Some(&viewport)), &card);
+                }
+            }
+            None => self.draw_flat(snapshot),
+        }
+        snapshot.restore();
+    }
+
+    /// The card without its tilt or shadow, at 300 × 420; the shine as for
+    /// the tilt.
+    fn draw_flat(&self, snapshot: &gtk::Snapshot) {
+        let look = self.imp().look.borrow();
+        let (px, py) = self.imp().tilt.get();
+        let color = look.color.unwrap_or(DEFAULT_ACCENT);
+        let card = graphene::Rect::new(0.0, 0.0, CARD_W, CARD_H);
+        let rounded = gsk::RoundedRect::from_rect(card, RADIUS);
         snapshot.push_rounded_clip(&rounded);
         // How much the shine shows: some at rest, all when tilted.
         let lean = (px * px + py * py).sqrt().min(1.0);
@@ -252,7 +278,7 @@ impl HoloCard {
             self.draw_face(snapshot, &look, color);
             snapshot.pop();
             snapshot.push_opacity(f64::from(strength));
-            draw_holo(snapshot, look.holo, px, py);
+            draw_holo(snapshot, look.holo, (px, py), (CARD_W, CARD_H));
             snapshot.pop();
             snapshot.pop();
         }
@@ -273,7 +299,6 @@ impl HoloCard {
         snapshot.pop();
         let frame = alpha(color, 1.0);
         snapshot.append_border(&rounded, &[5.0; 4], &[frame, frame, frame, frame]);
-        snapshot.restore();
     }
 
     /// Background, picture, band, number, name and place.
@@ -436,9 +461,10 @@ enum Anchor {
     Center,
 }
 
-/// The shine, over the whole card; moves with the tilt.
-fn draw_holo(snapshot: &gtk::Snapshot, holo: Holo, px: f32, py: f32) {
-    let card = graphene::Rect::new(0.0, 0.0, CARD_W, CARD_H);
+/// The shine over a `w` × `h` area (the card's, or a button's); moves
+/// with the tilt.
+fn draw_holo(snapshot: &gtk::Snapshot, holo: Holo, (px, py): (f32, f32), (w, h): (f32, f32)) {
+    let card = graphene::Rect::new(0.0, 0.0, w, h);
     let shift = (px + py) * 140.0;
     match holo {
         Holo::Rainbow => rainbow(snapshot, &card, shift, 0.55),
@@ -461,10 +487,30 @@ fn draw_holo(snapshot: &gtk::Snapshot, holo: Holo, px: f32, py: f32) {
             rainbow(snapshot, &card, shift, 0.6);
             snapshot.pop();
         }
-        Holo::Sparkles => points(snapshot, 320, (1.8, 4.5), (px, py), false),
-        Holo::Stars => points(snapshot, 45, (9.0, 20.0), (px, py), true),
+        // As many as on a card, for the same area.
+        Holo::Sparkles => points(
+            snapshot,
+            density(320, w, h),
+            (1.8, 4.5),
+            (px, py),
+            (w, h),
+            false,
+        ),
+        Holo::Stars => points(
+            snapshot,
+            density(45, w, h),
+            (9.0, 20.0),
+            (px, py),
+            (w, h),
+            true,
+        ),
         Holo::None => {}
     }
+}
+
+/// `count` per card's area, for a `w` × `h` one (at least one).
+fn density(count: u32, w: f32, h: f32) -> u32 {
+    ((count as f32 * w * h / (CARD_W * CARD_H)).round() as u32).max(1)
 }
 
 fn rainbow(snapshot: &gtk::Snapshot, card: &graphene::Rect, shift: f32, strength: f32) {
@@ -492,6 +538,7 @@ fn points(
     count: u32,
     (min, max): (f32, f32),
     (px, py): (f32, f32),
+    (w, h): (f32, f32),
     stars: bool,
 ) {
     let mut seed = 0x9e37_79b9_u32;
@@ -502,7 +549,7 @@ fn points(
         seed as f32 / u32::MAX as f32
     };
     for _ in 0..count {
-        let (x, y) = (next() * CARD_W, next() * CARD_H);
+        let (x, y) = (next() * w, next() * h);
         let size = min + next() * (max - min);
         let phase = next() * 2.0 * PI;
         let (kx, ky) = (2.0 + next() * 4.0, 2.0 + next() * 4.0);
@@ -559,4 +606,321 @@ fn alpha(color: u32, alpha: f32) -> gdk::RGBA {
     let mut rgba = crate::widgets::rgba(color);
     rgba.set_alpha(alpha);
     rgba
+}
+
+// ------------------------------------------------------- the button ----
+
+mod shine_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Shine {
+        pub holo: Cell<Holo>,
+        pub color: Cell<u32>,
+        pub tick: RefCell<Option<gtk::TickCallbackId>>,
+        /// Seconds since it started moving.
+        pub time: Cell<f32>,
+        pub start: Cell<Option<i64>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Shine {
+        const NAME: &'static str = "HarmonyCardShine";
+        type Type = super::Shine;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Shine {}
+
+    impl WidgetImpl for Shine {
+        fn map(&self) {
+            self.parent_map();
+            let id = self.obj().add_tick_callback(|shine, clock| {
+                let imp = shine.imp();
+                let now = clock.frame_time();
+                let start = imp.start.get().unwrap_or(now);
+                imp.start.set(Some(start));
+                imp.time.set((now - start) as f32 / 1_000_000.0);
+                shine.queue_draw();
+                glib::ControlFlow::Continue
+            });
+            self.tick.replace(Some(id));
+        }
+
+        fn unmap(&self) {
+            if let Some(id) = self.tick.take() {
+                id.remove();
+            }
+            self.parent_unmap();
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (w, h) = (obj.width() as f32, obj.height() as f32);
+            let bounds = graphene::Rect::new(0.0, 0.0, w, h);
+            let color = self.color.get();
+            // A slow circle, as if the card were turned in the hand.
+            let t = self.time.get();
+            let (px, py) = ((t * 0.9).sin() * 0.8, (t * 0.7).cos() * 0.8);
+            snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, h / 2.0));
+            // As on the card: the pattern lights up the colour under it.
+            let holo = self.holo.get();
+            snapshot.push_blend(match holo {
+                Holo::Rainbow | Holo::Lines => gsk::BlendMode::ColorDodge,
+                _ => gsk::BlendMode::Screen,
+            });
+            snapshot.append_linear_gradient(
+                &bounds,
+                &graphene::Point::new(0.0, 0.0),
+                &graphene::Point::new(w, 0.0),
+                &[
+                    gsk::ColorStop::new(0.0, alpha(mix(color, DARK, 0.45), 1.0)),
+                    gsk::ColorStop::new(1.0, alpha(color, 1.0)),
+                ],
+            );
+            snapshot.pop();
+            // The pattern smaller than on the card, so more of it shows.
+            snapshot.save();
+            let scale = h / 110.0;
+            snapshot.scale(scale, scale);
+            draw_holo(snapshot, holo, (px, py), (w / scale, h / scale));
+            snapshot.restore();
+            snapshot.pop();
+            // A glare that sweeps across.
+            let x = w * (0.5 + px * 0.7);
+            snapshot.append_radial_gradient(
+                &bounds,
+                &graphene::Point::new(x, h / 2.0),
+                h * 1.6,
+                h * 1.6,
+                0.0,
+                1.0,
+                &[
+                    gsk::ColorStop::new(0.0, alpha(0xffffff, 0.35)),
+                    gsk::ColorStop::new(1.0, alpha(0xffffff, 0.0)),
+                ],
+            );
+            snapshot.pop();
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Shine(ObjectSubclass<shine_imp::Shine>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// "Ver cartão", shining with the owner's pattern (the rainbow when they
+/// chose none). `look` gives the card when clicked: it may have changed.
+pub(crate) fn view_button(
+    holo: Holo,
+    color: Option<u32>,
+    look: impl Fn() -> Option<Look> + 'static,
+) -> gtk::Button {
+    let shine: Shine = glib::Object::new();
+    shine.imp().holo.set(if holo == Holo::None {
+        Holo::Rainbow
+    } else {
+        holo
+    });
+    shine.imp().color.set(color.unwrap_or(DEFAULT_ACCENT));
+    let content = gtk::Box::builder()
+        .spacing(8)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .build();
+    content.append(&gtk::Image::from_icon_name("starred-symbolic"));
+    content.append(&gtk::Label::new(Some("Ver cartão")));
+    let overlay = gtk::Overlay::builder().child(&shine).build();
+    overlay.add_overlay(&content);
+    let button = gtk::Button::builder()
+        .child(&overlay)
+        .height_request(38)
+        .css_classes(["harmony-card-button"])
+        .build();
+    button.connect_clicked(move |button| {
+        if let Some(look) = look() {
+            // Out of the popover first, if in one.
+            if let Some(popover) = button
+                .ancestor(gtk::Popover::static_type())
+                .and_downcast::<gtk::Popover>()
+            {
+                popover.popdown();
+            }
+            spotlight(look);
+        }
+    });
+    button
+}
+
+// ---------------------------------------------------- the spotlight ----
+
+thread_local! {
+    /// Where the spotlight shows: the window's overlay and what it blurs.
+    static STAGE: RefCell<Option<(glib::WeakRef<gtk::Overlay>, glib::WeakRef<gtk::Widget>)>> =
+        const { RefCell::new(None) };
+}
+
+/// The window's `overlay`, over `content` (what shows blurred behind a
+/// card). Once, when the window is made.
+pub(crate) fn set_stage(overlay: &gtk::Overlay, content: &impl IsA<gtk::Widget>) {
+    STAGE.with_borrow_mut(|stage| {
+        *stage = Some((overlay.downgrade(), content.upcast_ref().downgrade()));
+    });
+}
+
+/// How long the card takes to come up.
+const APPEAR_SECS: f32 = 0.22;
+
+mod spot_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Spotlight {
+        pub backdrop: RefCell<Option<gtk::WidgetPaintable>>,
+        pub card: RefCell<Option<HoloCard>>,
+        /// 0 to 1 as it appears.
+        pub shown: Cell<f32>,
+        /// Frame time it started appearing.
+        pub start: Cell<Option<i64>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Spotlight {
+        const NAME: &'static str = "HarmonyCardSpotlight";
+        type Type = super::Spotlight;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Spotlight {
+        fn dispose(&self) {
+            if let Some(card) = self.card.take() {
+                card.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Spotlight {
+        fn measure(&self, _: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            (0, 0, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            if let Some(card) = self.card.borrow().as_ref() {
+                let (_, w, _, _) = card.measure(gtk::Orientation::Horizontal, -1);
+                let (_, h, _, _) = card.measure(gtk::Orientation::Vertical, -1);
+                card.size_allocate(
+                    &gtk::Allocation::new((width - w) / 2, (height - h) / 2, w, h),
+                    -1,
+                );
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (w, h) = (obj.width() as f32, obj.height() as f32);
+            let shown = self.shown.get();
+            let ease = 1.0 - (1.0 - shown).powi(3);
+            if let Some(backdrop) = self.backdrop.borrow().as_ref() {
+                snapshot.push_blur(f64::from(14.0 * ease));
+                backdrop.snapshot(snapshot, f64::from(w), f64::from(h));
+                snapshot.pop();
+            }
+            snapshot.append_color(
+                &alpha(0x000000, 0.5 * ease),
+                &graphene::Rect::new(0.0, 0.0, w, h),
+            );
+            if let Some(card) = self.card.borrow().as_ref() {
+                // Comes up a little from below, growing.
+                let grow = 0.85 + 0.15 * ease;
+                snapshot.push_opacity(f64::from(ease));
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(
+                    w / 2.0,
+                    h / 2.0 + 30.0 * (1.0 - ease),
+                ));
+                snapshot.scale(grow, grow);
+                snapshot.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
+                obj.snapshot_child(card, snapshot);
+                snapshot.restore();
+                snapshot.pop();
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Spotlight(ObjectSubclass<spot_imp::Spotlight>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// Shows `look` large in the middle of the window, the rest blurred; a
+/// click anywhere or Esc closes it. Returns the card shown.
+pub(crate) fn spotlight(look: Look) -> Option<HoloCard> {
+    let (overlay, content) = STAGE.with_borrow(|stage| {
+        stage
+            .as_ref()
+            .and_then(|(o, c)| Some((o.upgrade()?, c.upgrade()?)))
+    })?;
+    let spot: Spotlight = glib::Object::builder()
+        .property("focusable", true)
+        .property("can-target", true)
+        .build();
+    let imp = spot.imp();
+    imp.backdrop
+        .replace(Some(gtk::WidgetPaintable::new(Some(&content))));
+    // The window's height decides the size, between 0.8 and 1.3 times.
+    let scale = (overlay.height() as f32 * 0.8 / (CARD_H + 2.0 * MARGIN)).clamp(0.8, 1.3);
+    let card = HoloCard::new(look, scale);
+    card.set_parent(&spot);
+    imp.card.replace(Some(card.clone()));
+
+    let close = {
+        let spot = spot.downgrade();
+        let overlay = overlay.downgrade();
+        move || {
+            if let (Some(spot), Some(overlay)) = (spot.upgrade(), overlay.upgrade())
+                && spot.parent().is_some()
+            {
+                overlay.remove_overlay(&spot);
+            }
+        }
+    };
+    let click = gtk::GestureClick::new();
+    click.connect_released({
+        let close = close.clone();
+        move |_, _, _, _| close()
+    });
+    spot.add_controller(click);
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    spot.add_controller(keys);
+    spot.set_cursor_from_name(Some("pointer"));
+
+    overlay.add_overlay(&spot);
+    spot.grab_focus();
+    spot.add_tick_callback(|spot, clock| {
+        let imp = spot.imp();
+        let now = clock.frame_time();
+        let start = imp.start.get().unwrap_or(now);
+        imp.start.set(Some(start));
+        let shown = ((now - start) as f32 / 1_000_000.0 / APPEAR_SECS).min(1.0);
+        imp.shown.set(shown);
+        spot.queue_draw();
+        if shown >= 1.0 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+    Some(card)
 }

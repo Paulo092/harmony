@@ -237,3 +237,20 @@ popover.harmony-profile-popover > contents { padding: 0; border-radius: 12px; }
 .harmony-profile-preview { margin: 6px 0 18px 0; }
 textview.harmony-bio-field, textview.harmony-bio-field text { background-color: transparent; }
 .harmony-bio-box { background-color: #24252b; border-radius: 8px; padding: 10px 12px; }
+
+/* Collectible cards */
+.harmony-card-number { color: #a3a5ad; font-weight: 800; font-style: italic; }
+button.harmony-card-button {
+  padding: 0;
+  border-radius: 999px;
+  background: none;
+  box-shadow: 0 2px 8px alpha(black, 0.35);
+}
+button.harmony-card-button label,
+button.harmony-card-button image {
+  color: white;
+  font-weight: 800;
+  -gtk-icon-shadow: 0 1px 2px alpha(black, 0.6);
+  text-shadow: 0 1px 2px alpha(black, 0.6);
+}
+button.harmony-card-button:hover { box-shadow: 0 2px 14px alpha(white, 0.25); }

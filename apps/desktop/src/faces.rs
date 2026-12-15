@@ -17,7 +17,7 @@ use harmony_media::session::VoiceEvent;
 use harmony_media::voice::Speaker;
 use harmony_protocol::{Card, PeerId, ProfilePart, check_profile_image};
 
-use crate::card::{HoloCard, Look};
+use crate::card::Look;
 
 use crate::widgets::{initial, label, paragraph, person_color, readable, text_on};
 
@@ -108,9 +108,14 @@ fn make_avatar(who: Who, name: &str, size: i32, follows_voice: bool) -> gtk::Box
         .build();
     let picture = Cover::new(size, size);
     picture.set_visible(false);
+    // The initial expands to fill the circle; set here so that does not
+    // spread to the rows around it (without a picture, a row of the
+    // sidebar took all the height).
     let root = gtk::Box::builder()
         .width_request(size)
         .height_request(size)
+        .hexpand(false)
+        .vexpand(false)
         .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .overflow(gtk::Overflow::Hidden)
@@ -680,59 +685,36 @@ fn color_class(color: u32) -> String {
     class
 }
 
-/// The profile card of `who`, as known now: their collectible card and
-/// what they wrote; someone on 1.2 has no collectible card, and gets the
-/// plain one (banner, picture, name and text).
-pub(crate) fn card(who: Who) -> gtk::Box {
-    let (name, bio, color, banner, art, collectible) = with_face(who, |face| {
+/// `who`'s collectible card as it shows now, if their profile has one
+/// (from 1.3).
+pub(crate) fn look(who: Who) -> Option<Look> {
+    with_face(who, |face| {
+        let card = face.card.as_ref()?;
+        Some(Look {
+            name: face.name.clone(),
+            color: face.color,
+            number: card.number,
+            holo: card.holo,
+            art: face.avatar.clone(),
+            backdrop: face.banner.clone(),
+            place: None,
+        })
+    })
+}
+
+/// The profile card of `who`: banner, picture, name and text, as known
+/// now. With `card_button`, and a collectible card in their profile, a
+/// shining "Ver cartão" that shows it large.
+pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
+    let (name, bio, color, banner, collectible) = with_face(who, |face| {
         (
             face.name.clone(),
             face.bio.clone(),
             face.color,
             face.banner.clone(),
-            face.avatar.clone(),
             face.card.clone(),
         )
     });
-    if let Some(collectible) = collectible {
-        let root = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .width_request(300)
-            .css_classes(["harmony-collectible"])
-            .build();
-        root.append(&HoloCard::new(
-            Look {
-                name: name.clone(),
-                color,
-                number: collectible.number,
-                holo: collectible.holo,
-                art,
-                backdrop: banner.clone(),
-                place: None,
-            },
-            0.8,
-        ));
-        let texts = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_start(16)
-            .margin_end(16)
-            .margin_bottom(16)
-            .build();
-        if who == Who::Me {
-            let me = label("Você", &["harmony-muted", "harmony-small"]);
-            me.set_halign(gtk::Align::Center);
-            texts.append(&me);
-        }
-        if !bio.is_empty() {
-            let bio = paragraph(&bio, &["harmony-profile-bio"]);
-            bio.set_justify(gtk::Justification::Center);
-            bio.set_max_width_chars(36);
-            texts.append(&bio);
-        }
-        root.append(&texts);
-        return root;
-    }
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .width_request(300)
@@ -768,12 +750,25 @@ pub(crate) fn card(who: Who) -> gtk::Box {
         .margin_top(10)
         .margin_bottom(16)
         .build();
-    texts.append(&label(&name, &["title-3"]));
+    let title = gtk::Box::builder().spacing(8).build();
+    title.append(&label(&name, &["title-3"]));
+    if let Some(number) = collectible.as_ref().and_then(|c| c.number) {
+        let number = label(&format!("#{number}"), &["harmony-card-number"]);
+        number.set_valign(gtk::Align::Baseline);
+        number.set_tooltip_text(Some("O número do cartão"));
+        title.append(&number);
+    }
+    texts.append(&title);
     if who == Who::Me {
         texts.append(&label("Você", &["harmony-muted", "harmony-small"]));
     }
     if !bio.is_empty() {
         texts.append(&paragraph(&bio, &["harmony-profile-bio"]));
+    }
+    if let Some(collectible) = collectible.filter(|_| card_button) {
+        let button = crate::card::view_button(collectible.holo, color, move || look(who));
+        button.set_margin_top(4);
+        texts.append(&button);
     }
     card.append(&texts);
     card
@@ -793,7 +788,7 @@ pub(crate) fn opens_card(widget: &impl IsA<gtk::Widget>, who: Who) {
         let Some(anchor) = gesture.widget() else {
             return;
         };
-        let content = card(who);
+        let content = card(who, true);
         let popover = gtk::Popover::builder()
             .child(&content)
             .css_classes(["harmony-profile-popover"])
