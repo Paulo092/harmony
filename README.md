@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v1.3.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
+> **Estado:** v1.3.1. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -88,7 +88,7 @@ O Ubuntu 22.04 (Zorin 17) não serve: traz GStreamer 1.20, e o Harmony precisa d
 
 Abra **Harmony** pelo menu de aplicativos, ou rode `harmony` no terminal.
 
-- **Criar uma sala:** escolha o nome e o microfone (ou "Nenhum", para só ouvir) e clique em *Criar sala*. Copie o link do convite (no meio da tela ou no botão de pessoas, no topo) e mande para quem vai participar. A sala dura enquanto você estiver nela.
+- **Criar uma sala:** escolha o nome e o microfone (ou "Nenhum", para só ouvir) e clique em *Criar sala*. Copie o link do convite (no meio da tela ou no botão de pessoas, no topo) e mande para quem vai participar. Um link novo pode levar alguns minutos para funcionar pela internet: enquanto isso o app mostra "Preparando o link do convite…" e só libera o *Copiar* quando ele estiver pronto; deixe a sala aberta, porque abrir outra gera outro link. A sala dura enquanto você estiver nela.
 - **Entrar numa sala:** cole o link, digite seu nome, escolha o microfone e clique em *Entrar*.
 - **Transmitir:** na sala, clique em *Transmitir*, escolha a qualidade e o áudio e clique em *Escolher a tela*; o sistema pergunta o que compartilhar. Durante a transmissão, o botão *Transmitindo* troca o áudio ou para.
 - **Assistir:** cada transmissão no ar aparece num cartão embaixo; clique em *Assistir*. A primeira fica em destaque (clique duas vezes para tela cheia); as outras aparecem em miniatura — clique numa para destacá-la. Cada cartão tem o volume daquela transmissão.
@@ -193,6 +193,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v1.1.1: cor do perfil no nome e no contorno de fala, cor de destaque do app
 - [x] v1.2: taxa de vídeo que se adapta à internet de quem assiste
 - [x] v1.3: cartões colecionáveis com efeito holográfico e a coleção na tela inicial
+- [x] v1.3.1: o app avisa quando o link do convite está pronto, quem entra espera o link ficar pronto (até 15 min), e dicas enquanto se espera
 - [ ] Personalização: "Jogando X" automático pela Steam, som de entrada, ícone do app, emojis personalizados
 - [ ] Depois: sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
