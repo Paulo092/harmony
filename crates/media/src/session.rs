@@ -201,6 +201,11 @@ pub enum RoomEvent {
     /// The connection to the host dropped; joining the room again.
     /// `Joined` follows when it works.
     Reconnecting,
+    /// Guest, first time in: the invite's address does not answer yet
+    /// (a fresh Quick Tunnel can take minutes to exist), or no longer (the
+    /// room closed). Still trying, for up to [`JOIN_WAIT`]; `Joined` follows
+    /// when it works.
+    WaitingForLink,
     Voice(VoiceEvent),
     Chat(ChatEvent),
     /// Someone's profile, as far as it came: again when a picture arrives
@@ -484,6 +489,13 @@ pub fn signaling_url_for(link: &str, server: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_SIGNALING_URL.into())
 }
 
+/// How long someone opening an invite keeps trying to reach the room: a
+/// fresh Quick Tunnel's address can take minutes to exist (seen: over ten).
+pub const JOIN_WAIT: Duration = Duration::from_secs(15 * 60);
+/// [`RoomEvent::WaitingForLink`] after trying this long: the first few
+/// seconds are normal.
+const LINK_HINT_AFTER: Duration = Duration::from_secs(5);
+
 /// How long a guest keeps trying to get back into the room after the direct
 /// connection to the host drops (network change, router restart…), counted
 /// from the drop.
@@ -575,6 +587,9 @@ pub async fn run_room(
     let mut pauses = RECONNECT_PAUSES.iter().copied();
     let end = loop {
         let mut connected = false;
+        // Only the first time in (`dropped_at` is set before every later
+        // try): getting back in has its own window.
+        room.first_join = place.role == Role::Guest && dropped_at.is_none();
         let result = room
             .stay(
                 &session,
@@ -691,6 +706,10 @@ struct Watching {
 struct Room {
     events: UnboundedSender<RoomEvent>,
     bus: UnboundedSender<BusMessage>,
+    /// The next stay is a guest's first try to get in: it waits up to
+    /// [`JOIN_WAIT`] for the invite's address and reports
+    /// [`RoomEvent::WaitingForLink`].
+    first_join: bool,
     next_tag: u64,
     muted: bool,
     speaking: SpeakingTracker,
@@ -728,6 +747,7 @@ impl Room {
         Self {
             events,
             bus,
+            first_join: false,
             next_tag: 0,
             muted: false,
             speaking: SpeakingTracker::default(),
@@ -793,8 +813,23 @@ impl Room {
         mut stop: Pin<&mut S>,
         connected: &mut bool,
     ) -> Result<RoomEnd, SessionError> {
+        let (wait, events) = if self.first_join {
+            (JOIN_WAIT, Some(self.events.clone()))
+        } else {
+            (client::RETRY_FOR, None)
+        };
+        let mut told = false;
+        let waiting = move |spent: Duration| {
+            if let Some(events) = &events
+                && !told
+                && spent >= LINK_HINT_AFTER
+            {
+                told = true;
+                let _ = events.send(RoomEvent::WaitingForLink);
+            }
+        };
         let (signaling, mut incoming) = tokio::select! {
-            result = client::connect(&place.server) => result?,
+            result = client::connect_waiting(&place.server, wait, waiting) => result?,
             () = stop.as_mut() => return Ok(RoomEnd::Stopped),
         };
         signaling.send(ClientMessage::Join {

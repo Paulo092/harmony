@@ -37,6 +37,9 @@ hmac = "0.12"
 libc = "0.2"
 # libpipewire 0.3 API; Ubuntu 24.04 ships PipeWire 1.0. Needs clang (bindgen) to build.
 pipewire = "0.10"
+# HTTPS checks of the room's tunnel link (DNS over HTTPS, /healthz). No
+# provider of its own: rustls uses ring, like the signaling client.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # TLS for wss:// in the signaling client; exactly one crypto provider (ring).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }

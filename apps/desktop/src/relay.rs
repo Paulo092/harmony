@@ -5,7 +5,7 @@
 //! existing server; `HARMONY_NO_TUNNEL=1` keeps the server local (tests on
 //! one machine).
 
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,6 +16,17 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(40);
+/// Checks of the link while it is not ready, and once it is.
+const CHECK_PREPARING: Duration = Duration::from_secs(5);
+const CHECK_READY: Duration = Duration::from_secs(30);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Public DNS-over-HTTPS resolvers, by address: the system resolver keeps a
+/// "does not exist" for a while, and the name may not resolve yet there.
+/// Either one finding the name is enough.
+const RESOLVERS: [&str; 2] = [
+    "https://1.1.1.1/dns-query?type=A&name=",
+    "https://8.8.8.8/resolve?type=A&name=",
+];
 
 /// Keeps the helper processes alive; [`Relay::stop`] (or dropping it) stops
 /// them.
@@ -115,7 +126,7 @@ async fn start_tunnel(local: &str) -> anyhow::Result<(Child, String)> {
 
     let url = tokio::time::timeout(TUNNEL_TIMEOUT, async {
         while let Some(line) = lines.next_line().await? {
-            tracing::debug!(target: "cloudflared", "{line}");
+            tracing::info!(target: "cloudflared", "{line}");
             if let Some(url) = tunnel_url(&line) {
                 return Ok(url);
             }
@@ -126,13 +137,184 @@ async fn start_tunnel(local: &str) -> anyhow::Result<(Child, String)> {
     .context("cloudflared did not open the tunnel in time")??;
     tracing::info!(%url, "tunnel open");
 
-    // Keep draining stderr: a full pipe would block cloudflared.
+    // Keep draining stderr (a full pipe would block cloudflared), into the
+    // log: it says when the tunnel drops or reconnects.
     tokio::spawn(async move {
         while let Ok(Some(line)) = lines.next_line().await {
-            tracing::debug!(target: "cloudflared", "{line}");
+            tracing::info!(target: "cloudflared", "{line}");
         }
     });
     Ok((child, url))
+}
+
+/// Whether the invite link works from the internet, as far as we can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkState {
+    /// The address does not exist yet: a fresh Quick Tunnel's can take
+    /// minutes (seen: over ten).
+    Preparing,
+    /// The address exists and leads to our server.
+    Ready,
+    /// The address exists but our server does not answer through it (the
+    /// tunnel dropped, or the name still points at an old tunnel).
+    NotResponding,
+    /// The checks themselves failed (no internet, resolvers blocked):
+    /// nothing to say either way.
+    Unknown,
+}
+
+/// Checks `public_url` (our tunnel's `https://…` address) until dropped,
+/// reporting each change of [`LinkState`] to `report`.
+pub async fn watch_link(public_url: String, report: impl Fn(LinkState)) {
+    let Some(host) = public_url.strip_prefix("https://").map(str::to_owned) else {
+        return;
+    };
+    let resolver = match http_client().build() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("cannot check the invite link: {err}");
+            return;
+        }
+    };
+    let mut shown = None;
+    let mut ever_ready = false;
+    // A single failed check after the link worked may be a hiccup.
+    let mut failures = 0u32;
+    loop {
+        let mut state = check_link(&resolver, &host).await;
+        // A fresh name can resolve a few seconds before Cloudflare routes it
+        // to our tunnel (seen: HTTP 530 for ~8 s): still getting ready.
+        if state == LinkState::NotResponding && !ever_ready {
+            state = LinkState::Preparing;
+        }
+        ever_ready |= state == LinkState::Ready;
+        if state == LinkState::NotResponding && shown == Some(LinkState::Ready) {
+            failures += 1;
+            if failures < 2 {
+                state = LinkState::Ready;
+            }
+        } else {
+            failures = 0;
+        }
+        if shown != Some(state) {
+            tracing::info!(?state, "invite link");
+            report(state);
+            shown = Some(state);
+        }
+        tokio::time::sleep(match state {
+            LinkState::Ready => CHECK_READY,
+            _ => CHECK_PREPARING,
+        })
+        .await;
+    }
+}
+
+async fn check_link(resolver: &reqwest::Client, host: &str) -> LinkState {
+    let addresses = match published(resolver, host).await {
+        Some(addresses) => addresses,
+        None => return LinkState::Unknown,
+    };
+    let Some(&ip) = addresses.first() else {
+        return LinkState::Preparing;
+    };
+    // Straight to that address: the system resolver may still hold the
+    // "does not exist" it got before.
+    let client = match http_client()
+        .resolve(host, SocketAddr::new(ip, 443))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!("cannot check the invite link: {err}");
+            return LinkState::Unknown;
+        }
+    };
+    let healthy = match client.get(format!("https://{host}/healthz")).send().await {
+        Ok(response) if response.status().is_success() => {
+            response.text().await.is_ok_and(|body| body.trim() == "ok")
+        }
+        Ok(response) => {
+            tracing::debug!(status = %response.status(), "invite link answers with an error");
+            false
+        }
+        Err(err) => {
+            tracing::debug!("invite link does not answer: {err}");
+            false
+        }
+    };
+    if healthy {
+        LinkState::Ready
+    } else {
+        LinkState::NotResponding
+    }
+}
+
+/// The addresses public resolvers give for `host`: empty when it does not
+/// exist (yet), `None` when no resolver could be asked.
+async fn published(client: &reqwest::Client, host: &str) -> Option<Vec<IpAddr>> {
+    let (first, second) = tokio::join!(
+        resolve(client, RESOLVERS[0], host),
+        resolve(client, RESOLVERS[1], host)
+    );
+    match (first, second) {
+        (Some(a), Some(b)) => Some(if a.is_empty() { b } else { a }),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
+}
+
+async fn resolve(client: &reqwest::Client, resolver: &str, host: &str) -> Option<Vec<IpAddr>> {
+    let reply = async {
+        client
+            .get(format!("{resolver}{host}"))
+            .header("accept", "application/dns-json")
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await
+    }
+    .await;
+    match reply {
+        Ok(body) => dns_answers(&body),
+        Err(err) => {
+            tracing::debug!(resolver, "DNS over HTTPS failed: {err}");
+            None
+        }
+    }
+}
+
+/// The IPv4 addresses in a DNS-over-HTTPS JSON reply (the format both
+/// Cloudflare and Google use); empty for "no such name".
+fn dns_answers(body: &[u8]) -> Option<Vec<IpAddr>> {
+    let reply: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let status = reply.get("Status")?.as_u64()?;
+    // 0: found; 3: no such name. Anything else says nothing.
+    if status == 3 {
+        return Some(Vec::new());
+    }
+    if status != 0 {
+        return None;
+    }
+    let answers = reply.get("Answer").and_then(|a| a.as_array());
+    Some(
+        answers
+            .into_iter()
+            .flatten()
+            .filter(|answer| answer.get("type").and_then(|t| t.as_u64()) == Some(1))
+            .filter_map(|answer| answer.get("data")?.as_str()?.parse().ok())
+            .collect(),
+    )
+}
+
+fn http_client() -> reqwest::ClientBuilder {
+    // reqwest brings no crypto provider of its own. Building a rustls
+    // config installs the process-wide one from rustls' features (ring
+    // only, see the workspace), as the signaling client gets it.
+    let _ = rustls::ClientConfig::builder();
+    reqwest::Client::builder()
+        .timeout(CHECK_TIMEOUT)
+        .user_agent("harmony")
 }
 
 /// `cloudflared` is not installed. Shown with installation instructions.
@@ -225,6 +407,60 @@ mod tests {
         harmony_protocol::client::connect(&wss)
             .await
             .expect("signaling reachable through the tunnel");
+    }
+
+    #[test]
+    fn reads_dns_over_https_replies() {
+        let found = br#"{"Status":0,"Answer":[{"name":"a.trycloudflare.com","type":5,"data":"b."},{"name":"b","type":1,"data":"104.16.230.132"}]}"#;
+        assert_eq!(
+            dns_answers(found),
+            Some(vec!["104.16.230.132".parse().expect("address")])
+        );
+        let missing =
+            br#"{"Status":3,"Authority":[{"name":"trycloudflare.com","type":6,"TTL":60}]}"#;
+        assert_eq!(dns_answers(missing), Some(Vec::new()));
+        assert_eq!(dns_answers(br#"{"Status":2}"#), None);
+        assert_eq!(dns_answers(b"<html>"), None);
+    }
+
+    /// Needs internet access.
+    #[tokio::test]
+    #[ignore = "needs internet access"]
+    async fn missing_link_is_preparing() {
+        let client = http_client().build().expect("client");
+        assert_eq!(
+            check_link(&client, "harmony-no-such-name-zz9.trycloudflare.com").await,
+            LinkState::Preparing
+        );
+    }
+
+    /// Opens a real tunnel and reports how long its link takes to work
+    /// (needs what `opens_a_reachable_room` needs; can take many minutes).
+    #[tokio::test]
+    #[ignore = "needs cloudflared and internet access; slow"]
+    async fn link_becomes_ready() {
+        let relay = Relay::start().await.expect("relay starts");
+        let host = relay
+            .public_url
+            .strip_prefix("https://")
+            .expect("https link")
+            .to_owned();
+        let client = http_client().build().expect("client");
+        let started = std::time::Instant::now();
+        let mut last = None;
+        while started.elapsed() < Duration::from_secs(25 * 60) {
+            let state = check_link(&client, &host).await;
+            if last != Some(state) {
+                eprintln!("{:>5}s {host}: {state:?}", started.elapsed().as_secs());
+                last = Some(state);
+            }
+            if state == LinkState::Ready {
+                break;
+            }
+            tokio::time::sleep(CHECK_PREPARING).await;
+        }
+        relay.stop().await;
+        assert_eq!(last, Some(LinkState::Ready));
     }
 
     #[test]

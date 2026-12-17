@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -20,9 +20,11 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::chat_panel::ChatPanel;
 use crate::faces::{self, Who};
 use crate::profile;
+use crate::relay::LinkState;
 use crate::room::{self, RoomOptions, RoomUpdate};
 use crate::share::{self, AudioChoice, ShareHandle, ShareOptions, ShareUpdate};
 use crate::sounds::{self, Sound};
+use crate::tips::{TIP_SECONDS, Tips};
 use crate::voice_panel::{Link, VoicePanel};
 use crate::widgets::{icon_button, label, live_badge, paragraph, section, text_button};
 use crate::window::{
@@ -76,6 +78,21 @@ struct Room {
     /// In the chat while it is empty.
     hint_title: gtk::Label,
     hint_text: gtk::Label,
+    /// A tip, while waiting (see [`Room::waiting`]).
+    tip: gtk::Label,
+    tips: Tips,
+    tip_step: Cell<usize>,
+    /// The hint's title until we are in.
+    opening_title: &'static str,
+    /// When the page opened: how long we have been waiting.
+    opened: Instant,
+    /// Guest: the invite's address does not answer yet; still trying.
+    waiting_link: Cell<bool>,
+    /// Our room's invite through the tunnel: whether it works yet. `None`
+    /// when not checked (joined someone's room, no tunnel).
+    link: Cell<Option<LinkState>>,
+    /// The open "Convidar" dialog's link status and copy button.
+    invite_view: RefCell<Option<(glib::WeakRef<gtk::Label>, glib::WeakRef<gtk::Button>)>>,
     copy_invite: gtk::Button,
     invite: RefCell<Option<String>>,
     /// Where our own room's server answers on this machine (we opened the
@@ -255,20 +272,24 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
 
     // ---- chat, with the hint it shows while empty
     let chat = ChatPanel::new(&own_name, controls.clone());
-    let hint_title = label(
-        if creating {
-            "Abrindo a sala…"
-        } else {
-            "Entrando na sala…"
-        },
-        &["harmony-title"],
-    );
+    let opening_title = if creating {
+        "Abrindo a sala…"
+    } else {
+        "Entrando na sala…"
+    };
+    let hint_title = label(opening_title, &["harmony-title"]);
     hint_title.set_halign(gtk::Align::Center);
     let hint_text = paragraph("", &["harmony-muted"]);
     hint_text.set_justify(gtk::Justification::Center);
     hint_text.set_max_width_chars(52);
     hint_text.set_xalign(0.5);
     hint_text.set_visible(false);
+    let tips = Tips::new();
+    let tip = paragraph(&tip_text(tips.at(0)), &["harmony-muted", "harmony-small"]);
+    tip.set_justify(gtk::Justification::Center);
+    tip.set_max_width_chars(52);
+    tip.set_xalign(0.5);
+    tip.set_margin_top(16);
     let copy_invite = text_button("Copiar o link do convite", true);
     copy_invite.set_halign(gtk::Align::Center);
     copy_invite.set_margin_top(8);
@@ -276,6 +297,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     chat.placeholder.append(&hint_title);
     chat.placeholder.append(&hint_text);
     chat.placeholder.append(&copy_invite);
+    chat.placeholder.append(&tip);
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -436,6 +458,14 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         chat,
         hint_title,
         hint_text,
+        tip,
+        tips,
+        tip_step: Cell::new(0),
+        opening_title,
+        opened: Instant::now(),
+        waiting_link: Cell::new(false),
+        link: Cell::new(None),
+        invite_view: RefCell::default(),
         copy_invite: copy_invite.clone(),
         invite: RefCell::default(),
         local_server: RefCell::default(),
@@ -553,6 +583,25 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     });
     *room.fullscreen_handler.borrow_mut() = Some(handler);
 
+    // While waiting: the time spent, and the next tip now and then.
+    glib::timeout_add_seconds_local(1, {
+        let room = Rc::downgrade(&room);
+        let mut ticks = 0u32;
+        move || {
+            let Some(room) = room.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if room.waiting() {
+                ticks += 1;
+                if ticks.is_multiple_of(TIP_SECONDS) {
+                    room.tip_step.set(room.tip_step.get() + 1);
+                }
+                room.refresh_hint();
+            }
+            glib::ControlFlow::Continue
+        }
+    });
+
     glib::spawn_future_local({
         let room = room.clone();
         async move {
@@ -560,6 +609,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
                 match update {
                     RoomUpdate::Status(text) => room.show_banner(text),
                     RoomUpdate::LocalServer(url) => *room.local_server.borrow_mut() = Some(url),
+                    RoomUpdate::Link(state) => room.link_changed(state),
                     RoomUpdate::Event(event) => room.event(event),
                     RoomUpdate::Finished(result) => {
                         room.finished(result);
@@ -595,6 +645,9 @@ impl Room {
     }
 
     fn copy_invite(&self, button: &gtk::Button) {
+        if self.link.get() == Some(LinkState::Preparing) {
+            return;
+        }
         if let Some(invite) = self.invite.borrow().as_deref() {
             button.clipboard().set_text(invite);
             self.ui.toast("Link copiado");
@@ -615,7 +668,13 @@ impl Room {
 
     fn event(self: &Rc<Self>, event: RoomEvent) {
         match event {
+            RoomEvent::WaitingForLink => {
+                self.waiting_link.set(true);
+                self.show_banner("O link ainda não responde. Tentando de novo…");
+                self.refresh_hint();
+            }
             RoomEvent::Joined { me, host, invite } => {
+                self.waiting_link.set(false);
                 sounds::play(if self.reconnecting.replace(false) {
                     Sound::Reconnected
                 } else {
@@ -848,26 +907,113 @@ impl Room {
         self.summary.detail.set_visible(!detail.is_empty());
         self.summary.detail.set_label(&detail);
 
-        if self.me.get().is_none() {
-            return;
-        }
-        let (title, text) = if links.is_empty() {
+        self.refresh_hint();
+    }
+
+    /// Still getting in, or our invite link is not ready yet: the hint
+    /// shows the time spent and tips.
+    fn waiting(&self) -> bool {
+        self.me.get().is_none()
+            || (self.link.get() == Some(LinkState::Preparing) && self.voice.links().is_empty())
+    }
+
+    /// The chat's hint while it is empty.
+    fn refresh_hint(&self) {
+        let alone = self.voice.links().is_empty();
+        let waited = elapsed(self.opened.elapsed());
+        let (title, text) = if self.me.get().is_none() {
+            if self.waiting_link.get() {
+                (
+                    "O link ainda não responde",
+                    Some(format!(
+                        "Um link novo leva alguns minutos para funcionar pela internet, e o \
+                         Harmony continua tentando sozinho por até 15 minutos. Se a sala já \
+                         fechou, peça um link novo a quem abriu.\n\nTentando há {waited}."
+                    )),
+                )
+            } else {
+                (self.opening_title, None)
+            }
+        } else if alone && self.link.get() == Some(LinkState::Preparing) {
+            (
+                "Preparando o link do convite…",
+                Some(format!(
+                    "A internet ainda está encontrando o endereço da sala, o que pode levar \
+                     alguns minutos. Deixe a sala aberta: fechar e abrir de novo cria outro \
+                     link, e a espera recomeça.\n\nEsperando há {waited}."
+                )),
+            )
+        } else if alone && self.link.get() == Some(LinkState::NotResponding) {
+            (
+                "O link parou de responder",
+                Some(
+                    "O endereço da sala não está respondendo pela internet. O Harmony continua \
+                     conferindo; se não voltar, feche a sala e abra outra para ter um link novo."
+                        .to_owned(),
+                ),
+            )
+        } else if alone {
             (
                 "Só você na sala",
-                "Mande o link do convite para quem vai participar. Até 5 pessoas, com voz, \
-                 chat e telas compartilhadas.",
+                Some(
+                    "Mande o link do convite para quem vai participar. Até 5 pessoas, com voz, \
+                     chat e telas compartilhadas."
+                        .to_owned(),
+                ),
             )
         } else {
             (
                 "Nenhuma mensagem ainda",
-                "As mensagens vão direto para quem está na sala e não ficam guardadas.",
+                Some(
+                    "As mensagens vão direto para quem está na sala e não ficam guardadas."
+                        .to_owned(),
+                ),
             )
         };
         self.hint_title.set_label(title);
-        self.hint_text.set_label(text);
-        self.hint_text.set_visible(true);
+        self.hint_text.set_visible(text.is_some());
+        if let Some(text) = text {
+            self.hint_text.set_label(&text);
+        }
+        let waiting = self.waiting();
+        self.tip.set_visible(waiting);
+        if waiting {
+            self.tip
+                .set_label(&tip_text(self.tips.at(self.tip_step.get())));
+        }
         self.copy_invite
-            .set_visible(links.is_empty() && self.invite.borrow().is_some());
+            .set_visible(self.me.get().is_some() && alone && self.invite.borrow().is_some());
+        self.copy_invite
+            .set_sensitive(self.link.get() != Some(LinkState::Preparing));
+    }
+
+    /// Our invite link started or stopped working from the internet.
+    fn link_changed(&self, state: LinkState) {
+        let before = self.link.replace(Some(state));
+        if state == LinkState::Ready
+            && matches!(
+                before,
+                Some(LinkState::Preparing | LinkState::NotResponding)
+            )
+        {
+            self.ui.toast("O link do convite está pronto");
+        }
+        self.refresh_hint();
+        self.refresh_invite_view();
+    }
+
+    /// The open "Convidar" dialog follows the link's state.
+    fn refresh_invite_view(&self) {
+        let view = self.invite_view.borrow();
+        let Some((status, copy)) = view.as_ref() else {
+            return;
+        };
+        if let Some(status) = status.upgrade() {
+            show_link_status(&status, self.link.get());
+        }
+        if let Some(copy) = copy.upgrade() {
+            copy.set_sensitive(self.link.get() != Some(LinkState::Preparing));
+        }
     }
 
     // ------------------------------------------------------------ tiles ----
@@ -1367,15 +1513,20 @@ fn invite_dialog(room: &Rc<Room>) {
     link.update_property(&[gtk::accessible::Property::Label("Link do convite")]);
     let copy = text_button("Copiar", true);
     copy.connect_clicked(on_click(room, |room, button| room.copy_invite(button)));
+    copy.set_sensitive(room.link.get() != Some(LinkState::Preparing));
     let line = row(8);
     line.append(&link);
     line.append(&copy);
+    let status = paragraph("", &["harmony-small"]);
+    show_link_status(&status, room.link.get());
+    *room.invite_view.borrow_mut() = Some((status.downgrade(), copy.downgrade()));
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(8)
         .build();
     content.append(&section("Link do convite"));
     content.append(&line);
+    content.append(&status);
     content.append(&paragraph(
         "Vale enquanto a sala estiver aberta, para até 5 pessoas. Quem abrir o link precisa \
          do Harmony instalado.",
@@ -1409,6 +1560,46 @@ fn invite_dialog(room: &Rc<Room>) {
     }
     set_margins(&content, 16, 20);
     panel_dialog("Convidar para a sala", &content).present(Some(&room.ui.window));
+}
+
+/// The invite link's state, in the "Convidar" dialog; hidden when unknown.
+fn show_link_status(status: &gtk::Label, state: Option<LinkState>) {
+    let (text, class) = match state {
+        Some(LinkState::Preparing) => (
+            "Preparando o link… A internet ainda está encontrando o endereço da sala, o que \
+             pode levar alguns minutos. O botão Copiar libera quando ele estiver pronto.",
+            "harmony-warn",
+        ),
+        Some(LinkState::Ready) => ("Link pronto: já funciona pela internet.", "harmony-good"),
+        Some(LinkState::NotResponding) => (
+            "O link não está respondendo pela internet agora. Quem já está na sala continua \
+             conectado.",
+            "harmony-warn",
+        ),
+        Some(LinkState::Unknown) | None => ("", ""),
+    };
+    status.set_label(text);
+    status.set_visible(!text.is_empty());
+    status.remove_css_class("harmony-good");
+    status.remove_css_class("harmony-warn");
+    if !class.is_empty() {
+        status.add_css_class(class);
+    }
+}
+
+fn tip_text(tip: &str) -> String {
+    format!("Dica: {tip}")
+}
+
+/// `m:ss` (or `h:mm:ss`).
+fn elapsed(time: Duration) -> String {
+    let secs = time.as_secs();
+    let (hours, minutes, seconds) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 /// Asks what to share (sound, quality), then the system's own dialog asks

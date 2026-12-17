@@ -20,6 +20,7 @@ mod room_page;
 mod settings;
 mod share;
 mod sounds;
+mod tips;
 mod voice_panel;
 mod widgets;
 mod window;

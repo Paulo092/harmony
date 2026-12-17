@@ -137,6 +137,10 @@ pub fn print_events(
                     }
                 }
                 RoomEvent::Reconnecting => println!("A conexão caiu. Entrando de novo na sala..."),
+                RoomEvent::WaitingForLink => println!(
+                    "O link ainda não responde (um link novo leva alguns minutos para \
+                     funcionar). Tentando por até 15 minutos..."
+                ),
                 RoomEvent::SignalingLost => {
                     println!("O servidor da sala sumiu: quem está conectado continua.");
                 }

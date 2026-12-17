@@ -15,6 +15,18 @@ pub enum ClientError {
     Connect(Box<tungstenite::Error>),
 }
 
+impl ClientError {
+    /// The address answers, but Cloudflare has no tunnel behind it (HTTP
+    /// 530, its error 1033): the room that link led to closed.
+    pub fn tunnel_gone(&self) -> bool {
+        match self {
+            Self::Connect(err) => {
+                matches!(&**err, tungstenite::Error::Http(response) if response.status().as_u16() == 530)
+            }
+        }
+    }
+}
+
 /// Sends messages to the server. Cheap to clone and usable from any thread,
 /// including GStreamer streaming threads.
 #[derive(Debug, Clone)]
@@ -50,11 +62,18 @@ impl SignalingReceiver {
     }
 }
 
-/// Network errors (DNS, refused, reset) are retried for about this long: a
-/// fresh Cloudflare Quick Tunnel hostname takes a few seconds to exist, and
-/// resolvers that saw it missing cache that answer (~65 s measured).
-const RETRY_FOR: Duration = Duration::from_secs(90);
+/// [`connect`] retries network errors (DNS, refused, reset) for about this
+/// long: a fresh Cloudflare Quick Tunnel hostname takes a while to exist,
+/// and resolvers that saw it missing cache that answer (~65 s measured).
+/// Someone opening an invite waits longer, see [`connect_waiting`].
+pub const RETRY_FOR: Duration = Duration::from_secs(90);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// While retrying, one log line every this many attempts (about a minute).
+const LOG_EVERY: u32 = 30;
+/// A fresh Quick Tunnel name can resolve a few seconds before Cloudflare
+/// routes it to the tunnel, answering HTTP 530 meanwhile (seen: ~8 s); the
+/// same answer for longer means the room closed.
+const TUNNEL_GRACE: Duration = Duration::from_secs(30);
 
 /// A ping this often keeps the connection from looking idle. Proxies close
 /// idle WebSockets: Cloudflare's tunnel after about 100 s, which once the
@@ -62,20 +81,50 @@ const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// leave about two minutes in, tearing their connections down.
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
 
+/// Whether a failed attempt, `spent` into trying, is worth another.
+fn retry(err: &tungstenite::Error, spent: Duration) -> bool {
+    match err {
+        // DNS (the name does not exist yet), refused, reset.
+        tungstenite::Error::Io(_) => true,
+        tungstenite::Error::Http(response) => {
+            response.status().as_u16() == 530 && spent < TUNNEL_GRACE
+        }
+        _ => false,
+    }
+}
+
 /// Connects to `url` (e.g. `ws://127.0.0.1:8080/ws`) and spawns the reader
-/// and writer tasks on the current Tokio runtime.
+/// and writer tasks on the current Tokio runtime. Network errors are
+/// retried for [`RETRY_FOR`].
 pub async fn connect(url: &str) -> Result<(SignalingSender, SignalingReceiver), ClientError> {
-    let attempts = RETRY_FOR.as_secs() / RETRY_EVERY.as_secs();
-    let mut attempt = 1;
+    connect_waiting(url, RETRY_FOR, |_| {}).await
+}
+
+/// Like [`connect`], retrying network errors for `wait`. A Quick Tunnel's
+/// address can take minutes to exist after the room opened (seen: over
+/// ten). `waiting` is told, after each failed attempt, how long it has
+/// been trying.
+pub async fn connect_waiting(
+    url: &str,
+    wait: Duration,
+    mut waiting: impl FnMut(Duration),
+) -> Result<(SignalingSender, SignalingReceiver), ClientError> {
+    let started = tokio::time::Instant::now();
+    let mut attempt = 0u32;
     let socket = loop {
+        attempt += 1;
         match connect_async(url).await {
             Ok((socket, _)) => break socket,
-            Err(tungstenite::Error::Io(err)) if attempt < attempts => {
-                tracing::warn!(
-                    attempt,
-                    "signaling server not reachable yet ({err}); retrying"
-                );
-                attempt += 1;
+            Err(err)
+                if started.elapsed() + RETRY_EVERY < wait && retry(&err, started.elapsed()) =>
+            {
+                if attempt % LOG_EVERY == 1 {
+                    tracing::warn!(
+                        attempt,
+                        "signaling server not reachable yet ({err}); retrying"
+                    );
+                }
+                waiting(started.elapsed());
                 tokio::time::sleep(RETRY_EVERY).await;
             }
             Err(err) => return Err(ClientError::Connect(Box::new(err))),

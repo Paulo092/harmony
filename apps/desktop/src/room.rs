@@ -10,7 +10,7 @@ use harmony_media::voice::Microphone;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::relay::{Relay, TunnelMissing};
+use crate::relay::{LinkState, Relay, TunnelMissing};
 use crate::runtime;
 
 pub struct RoomOptions {
@@ -26,6 +26,9 @@ pub enum RoomUpdate {
     /// Our room's server answers here too, on this machine only
     /// ([`Relay::local_url`]).
     LocalServer(String),
+    /// Whether our room's invite works from the internet yet; only for a
+    /// room we opened through the tunnel.
+    Link(LinkState),
     Event(RoomEvent),
     /// `Err` holds a message for the user (pt-BR).
     Finished(Result<RoomEnd, String>),
@@ -77,6 +80,7 @@ async fn run(
     tokio::pin!(stop);
     // Kept for the whole session: dropping it stops the server and tunnel.
     let mut relay = None;
+    let mut link_check = None;
     let entry = match options.link {
         Some(link) => {
             let _ = ui.send(RoomUpdate::Status("Entrando na sala…"));
@@ -94,6 +98,14 @@ async fn run(
             };
             if let Some(local) = &started.local_url {
                 let _ = ui.send(RoomUpdate::LocalServer(local.clone()));
+                // Through the tunnel: its address may take minutes to exist.
+                let report = ui.clone();
+                link_check = Some(tokio::spawn(crate::relay::watch_link(
+                    started.public_url.clone(),
+                    move |state| {
+                        let _ = report.send(RoomUpdate::Link(state));
+                    },
+                )));
             }
             relay = Some(started);
             entry
@@ -107,6 +119,9 @@ async fn run(
     let end = run_room(session, events, controls, stop)
         .await
         .context("room session failed");
+    if let Some(check) = link_check {
+        check.abort();
+    }
     if let Some(relay) = relay {
         relay.stop().await;
     }
@@ -122,8 +137,14 @@ fn describe(err: &anyhow::Error) -> String {
     }
     match err.downcast_ref::<SessionError>() {
         Some(SessionError::Link(_)) => "Esse link não é um convite do Harmony.".into(),
-        Some(SessionError::Signaling(_)) => "Não foi possível falar com a sala. Confira o \
-             link: o endereço muda toda vez que alguém abre uma sala nova."
+        Some(SessionError::Signaling(err)) if err.tunnel_gone() => {
+            "Esse link não leva mais a uma sala aberta: a sala fechou, ou o link é de uma sala \
+             antiga. Peça um link novo a quem abriu a sala."
+                .into()
+        }
+        Some(SessionError::Signaling(_)) => "Não foi possível falar com a sala. Se o link é \
+             novo, ele ainda pode não estar pronto: um link novo leva alguns minutos para \
+             funcionar. Se a sala fechou, peça um link novo a quem abriu a sala."
             .into(),
         Some(SessionError::Refused { code, .. }) => {
             use harmony_protocol::ErrorCode;
