@@ -1,6 +1,6 @@
 //! What the app remembers between runs, in
 //! `$XDG_CONFIG_HOME/harmony/settings.ini` (a GLib key file), and the
-//! settings menu (the gear): sounds and the app's look.
+//! settings menu (the gear): sounds, the app's look and what others see.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba, sectio
 
 const GROUP: &str = "sound";
 const LOOK: &str = "look";
+const PRIVACY: &str = "privacy";
 /// Written this long after the last change: a slider changes many times a
 /// second while dragged.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -35,6 +36,11 @@ pub(crate) struct SoundSettings {
     pub(crate) animate_when_speaking: bool,
     /// The app's accent colour (`None`: orange), only on this computer.
     pub(crate) accent: Option<u32>,
+    /// The room sees the Steam game we play ([`crate::playing`]).
+    pub(crate) show_game: bool,
+    /// Links we send in the chat go with a preview, which means visiting
+    /// their page ([`crate::link_preview`]).
+    pub(crate) link_previews: bool,
 }
 
 impl Default for SoundSettings {
@@ -46,6 +52,8 @@ impl Default for SoundSettings {
             videos: 1.0,
             animate_when_speaking: false,
             accent: None,
+            show_game: true,
+            link_previews: true,
         }
     }
 }
@@ -121,6 +129,8 @@ fn load() -> SoundSettings {
         sound.interface = volume("interface", sound.interface);
         sound.videos = volume("videos", sound.videos);
         sound.animate_when_speaking = keys.boolean(LOOK, "animate-only-speaking").unwrap_or(false);
+        sound.show_game = keys.boolean(PRIVACY, "show-game").unwrap_or(true);
+        sound.link_previews = keys.boolean(PRIVACY, "link-previews").unwrap_or(true);
         sound.accent = keys
             .string(LOOK, "accent")
             .ok()
@@ -167,6 +177,8 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_double(GROUP, "interface", sound.interface);
     keys.set_double(GROUP, "videos", sound.videos);
     keys.set_boolean(LOOK, "animate-only-speaking", sound.animate_when_speaking);
+    keys.set_boolean(PRIVACY, "show-game", sound.show_game);
+    keys.set_boolean(PRIVACY, "link-previews", sound.link_previews);
     match sound.accent {
         Some(accent) => keys.set_string(LOOK, "accent", &format!("#{accent:06x}")),
         // Not there is fine.
@@ -278,6 +290,33 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         });
     });
 
+    let privacy = section("Privacidade");
+    privacy.set_margin_top(10);
+    content.append(&privacy);
+    let (show_game_row, show_game) = switch_row(
+        "Mostrar na sala o jogo da Steam que estou jogando",
+        current.show_game,
+    );
+    content.append(&show_game_row);
+    show_game.connect_active_notify(|switch| {
+        set_sound(SoundSettings {
+            show_game: switch.is_active(),
+            ..sound()
+        });
+    });
+    let (link_previews_row, link_previews) =
+        switch_row("Mostrar prévia dos links que envio", current.link_previews);
+    link_previews_row.set_tooltip_text(Some(
+        "Para montar a prévia, o app abre a página do link. Quem recebe só vê a prévia, sem abrir nada.",
+    ));
+    content.append(&link_previews_row);
+    link_previews.connect_active_notify(|switch| {
+        set_sound(SoundSettings {
+            link_previews: switch.is_active(),
+            ..sound()
+        });
+    });
+
     music_on.connect_active_notify({
         let music = music.clone();
         move |switch| {
@@ -330,6 +369,8 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         when_speaking.downgrade(),
         accent.downgrade(),
         default_accent.downgrade(),
+        show_game.downgrade(),
+        link_previews.downgrade(),
     );
     watch_sound(move |s| {
         let (
@@ -340,6 +381,8 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             Some(when_speaking),
             Some(accent),
             Some(default_accent),
+            Some(show_game),
+            Some(link_previews),
         ) = (
             weak.0.upgrade(),
             weak.1.upgrade(),
@@ -348,12 +391,16 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             weak.4.upgrade(),
             weak.5.upgrade(),
             weak.6.upgrade(),
+            weak.7.upgrade(),
+            weak.8.upgrade(),
         )
         else {
             return false;
         };
         on.set_active(s.music_on);
         when_speaking.set_active(s.animate_when_speaking);
+        show_game.set_active(s.show_game);
+        link_previews.set_active(s.link_previews);
         let shown = s.accent.unwrap_or(DEFAULT_ACCENT);
         if from_rgba(&accent.rgba()) != shown {
             accent.set_rgba(&rgba(shown));
@@ -374,7 +421,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     let popover = gtk::Popover::builder().child(&content).build();
     gtk::MenuButton::builder()
         .icon_name("preferences-system-symbolic")
-        .tooltip_text("Configurações: sons e aparência")
+        .tooltip_text("Configurações: sons, aparência e privacidade")
         .css_classes(["flat"])
         .popover(&popover)
         .build()
@@ -387,6 +434,20 @@ fn slider(value: f64) -> gtk::Scale {
     scale.set_draw_value(false);
     scale.set_hexpand(true);
     scale
+}
+
+/// A line of text with a switch at its end.
+fn switch_row(text: &str, active: bool) -> (gtk::Box, gtk::Switch) {
+    let switch = gtk::Switch::builder()
+        .active(active)
+        .valign(gtk::Align::Center)
+        .build();
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let text = crate::widgets::paragraph(text, &[]);
+    text.set_hexpand(true);
+    row.append(&text);
+    row.append(&switch);
+    (row, switch)
 }
 
 #[cfg(test)]

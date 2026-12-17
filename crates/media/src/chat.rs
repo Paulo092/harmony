@@ -68,12 +68,27 @@ pub enum ChatIncoming {
     Ready { peer: PeerId },
 }
 
+/// A picture kept for as long as it is ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Pinned {
+    Profile(ProfilePart),
+    /// The cover of the game we play.
+    GameCover,
+}
+
+impl From<ProfilePart> for Pinned {
+    fn from(part: ProfilePart) -> Self {
+        Self::Profile(part)
+    }
+}
+
 /// Files we sent, kept for whoever asks for them, and the pictures of our
-/// profile, kept for as long as they are ours; outlives reconnections.
+/// profile and game, kept for as long as they are ours; outlives
+/// reconnections.
 #[derive(Debug, Default)]
 pub struct Outbox {
     files: Mutex<VecDeque<(u32, glib::Bytes)>>,
-    pinned: Mutex<HashMap<ProfilePart, (u32, glib::Bytes)>>,
+    pinned: Mutex<HashMap<Pinned, (u32, glib::Bytes)>>,
     next_id: AtomicU32,
 }
 
@@ -94,9 +109,11 @@ impl Outbox {
         id
     }
 
-    /// Keeps `data` as our profile's `part` (`None`: there is none), in
-    /// place of the one before; returns its id.
-    pub(crate) fn pin(&self, part: ProfilePart, data: Option<glib::Bytes>) -> Option<u32> {
+    /// Keeps `data` as our `part` (a picture of our profile, or our game's
+    /// cover; `None`: there is none), in place of the one before; returns
+    /// its id.
+    pub(crate) fn pin(&self, part: impl Into<Pinned>, data: Option<glib::Bytes>) -> Option<u32> {
+        let part = part.into();
         let mut pinned = self.pinned.lock().ok()?;
         let Some(data) = data else {
             pinned.remove(&part);

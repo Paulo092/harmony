@@ -58,6 +58,7 @@ pub fn print_events(
 ) {
     tokio::spawn(async move {
         let mut names: HashMap<PeerId, String> = HashMap::new();
+        let mut games: HashMap<PeerId, String> = HashMap::new();
         let mut files: HashMap<(PeerId, u32), String> = HashMap::new();
         let name_of = |names: &HashMap<PeerId, String>, peer: PeerId| {
             names
@@ -88,6 +89,7 @@ pub fn print_events(
                 }
                 RoomEvent::PeerLeft { peer } => {
                     println!("{} saiu.", name_of(&names, peer));
+                    games.remove(&peer);
                 }
                 RoomEvent::PeerConnected { peer } => {
                     println!("Conectado direto a {}.", name_of(&names, peer));
@@ -145,6 +147,26 @@ pub fn print_events(
                     println!("O servidor da sala sumiu: quem está conectado continua.");
                 }
                 RoomEvent::PeerInterrupted { .. } | RoomEvent::Profile { .. } => {}
+                RoomEvent::Playing {
+                    peer: Some(peer),
+                    playing,
+                } => {
+                    // Again when the cover arrives: only a new game is news.
+                    let name = playing.map(|game| game.name);
+                    if games.get(&peer) != name.as_ref() {
+                        match &name {
+                            Some(game) => {
+                                println!("{} está jogando {game}.", name_of(&names, peer));
+                            }
+                            None => println!("{} parou de jogar.", name_of(&names, peer)),
+                        }
+                    }
+                    match name {
+                        Some(name) => games.insert(peer, name),
+                        None => games.remove(&peer),
+                    };
+                }
+                RoomEvent::Playing { peer: None, .. } => {}
                 RoomEvent::Voice(event) => tracing::info!(?event, "voice"),
                 RoomEvent::Chat(event) => {
                     if let Some(line) = chat_line(&event, &names) {

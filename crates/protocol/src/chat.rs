@@ -14,6 +14,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::card::Card;
+use crate::game::Game;
+use crate::link::{
+    MAX_PREVIEW_DESCRIPTION_CHARS, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_SITE_CHARS,
+    MAX_PREVIEW_TITLE_CHARS, clean_line, is_link,
+};
 use crate::profile::{ProfileImage, ProfilePart, checked_color, clean_bio};
 
 /// Label of the data channel carrying [`ChatMessage`]s.
@@ -79,6 +84,28 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         card: Option<Card>,
     },
+    /// From 1.4: the preview of `url`, a link in a text the sender sent just
+    /// before ([`crate::link`]). `image`, a small picture, comes like a
+    /// profile's: asked for by its id, checked against its hash. Earlier
+    /// versions ignore the message.
+    LinkPreview {
+        url: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        site: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<ProfileImage>,
+    },
+    /// From 1.4: the game the sender is playing (`None`: none, or they
+    /// stopped). Sent like the profile: to each one when the channels open
+    /// and to everyone when it changes. Earlier versions ignore it.
+    Playing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        game: Option<Game>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -93,6 +120,10 @@ pub enum ChatError {
     FileTooLarge,
     #[error("not a chat message: {0}")]
     Invalid(String),
+    #[error("not a link")]
+    NotALink,
+    #[error("a link preview with nothing to show")]
+    EmptyPreview,
 }
 
 impl ChatMessage {
@@ -141,6 +172,40 @@ impl ChatMessage {
         }
     }
 
+    /// What we are playing, cleaned up (see [`Game`]).
+    pub fn playing(game: Option<Game>) -> Self {
+        Self::Playing {
+            game: Game::checked(game),
+        }
+    }
+
+    /// A link's preview: the texts are cleaned up and cut, a picture with an
+    /// impossible size or hash is left out. It needs at least a title or a
+    /// description.
+    pub fn link_preview(
+        url: &str,
+        title: &str,
+        description: &str,
+        site: &str,
+        image: Option<ProfileImage>,
+    ) -> Result<Self, ChatError> {
+        if !is_link(url) {
+            return Err(ChatError::NotALink);
+        }
+        let title = clean_line(title, MAX_PREVIEW_TITLE_CHARS);
+        let description = clean_line(description, MAX_PREVIEW_DESCRIPTION_CHARS);
+        if title.is_empty() && description.is_empty() {
+            return Err(ChatError::EmptyPreview);
+        }
+        Ok(Self::LinkPreview {
+            url: url.to_owned(),
+            title,
+            description,
+            site: clean_line(site, MAX_PREVIEW_SITE_CHARS),
+            image: image.filter(|i| i.valid_up_to(MAX_PREVIEW_IMAGE_BYTES)),
+        })
+    }
+
     /// Parses and checks a message received from another participant.
     pub fn from_json(json: &str) -> Result<Self, ChatError> {
         let msg: Self =
@@ -161,6 +226,14 @@ impl ChatMessage {
                 banner,
                 card,
             } => Ok(Self::profile(&bio, color, avatar, banner, card)),
+            Self::LinkPreview {
+                url,
+                title,
+                description,
+                site,
+                image,
+            } => Self::link_preview(&url, &title, &description, &site, image),
+            Self::Playing { game } => Ok(Self::playing(game)),
             other => Ok(other),
         }
     }
@@ -278,6 +351,44 @@ mod tests {
         assert_eq!(
             ChatMessage::from_json(odd),
             Ok(ChatMessage::profile("oi", None, None, None, None))
+        );
+    }
+
+    #[test]
+    fn link_preview_round_trip_and_cleanup() {
+        let image = ProfileImage {
+            id: 3,
+            size: 20_000,
+            sha256: "ab".repeat(32),
+        };
+        let sent = ChatMessage::link_preview(
+            "https://www.youtube.com/watch?v=abc",
+            " Um vídeo\n",
+            "Descrição",
+            "YouTube",
+            Some(image),
+        )
+        .unwrap();
+        let json = sent.to_json();
+        assert!(json.contains(r#""type":"link-preview""#));
+        assert!(json.contains(r#""title":"Um vídeo""#));
+        assert_eq!(ChatMessage::from_json(&json), Ok(sent));
+
+        // Not a link, or nothing to show: refused.
+        let bad = r#"{"type":"link-preview","url":"javascript:alert(1)","title":"x"}"#;
+        assert_eq!(ChatMessage::from_json(bad), Err(ChatError::NotALink));
+        let empty = r#"{"type":"link-preview","url":"https://a.com/","site":"A"}"#;
+        assert_eq!(ChatMessage::from_json(empty), Err(ChatError::EmptyPreview));
+        // A picture too big is left out.
+        let big = format!(
+            r#"{{"type":"link-preview","url":"https://a.com/","title":"A",
+               "image":{{"id":1,"size":{},"sha256":"{}"}}}}"#,
+            MAX_PREVIEW_IMAGE_BYTES + 1,
+            "ab".repeat(32)
+        );
+        assert_eq!(
+            ChatMessage::from_json(&big),
+            ChatMessage::link_preview("https://a.com/", "A", "", "", None)
         );
     }
 

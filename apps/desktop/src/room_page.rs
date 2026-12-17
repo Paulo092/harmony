@@ -163,6 +163,13 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
                 .is_ok()
         }
     });
+    // What we play, while in the room, if the settings let the room see it.
+    let (show_game, shown) = tokio::sync::watch::channel(crate::settings::sound().show_game);
+    crate::settings::watch_sound(move |s| {
+        show_game.send_if_modified(|shown| std::mem::replace(shown, s.show_game) != s.show_game);
+        !show_game.is_closed()
+    });
+    crate::runtime().spawn(crate::playing::follow(controls.clone(), shown));
 
     // ---- stage
     let picture = gtk::Picture::builder()
@@ -805,6 +812,11 @@ impl Room {
             RoomEvent::Voice(event) => {
                 faces::voice(&event);
                 self.voice.update(&event);
+            }
+            RoomEvent::Playing { peer, playing } => {
+                faces::set_playing(Who::from(peer), playing.as_deref());
+                self.voice
+                    .set_game(peer, playing.as_ref().map(|p| p.name.as_str()));
             }
             RoomEvent::Profile {
                 peer,

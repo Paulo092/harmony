@@ -12,7 +12,9 @@ mod card;
 mod chat;
 #[cfg(feature = "client")]
 pub mod client;
+mod game;
 mod image;
+mod link;
 mod messages;
 mod profile;
 mod room_id;
@@ -22,7 +24,14 @@ pub use chat::{
     CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
     MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, check_file_size, clean_file_name,
 };
+pub use game::{
+    Game, MAX_GAME_COVER_BYTES, MAX_GAME_NAME_CHARS, MAX_GAME_PLAYED_SECS, check_game_cover,
+};
 pub use image::{ImageFormat, ImageInfo, gif_frames, image_info};
+pub use link::{
+    MAX_LINK_CHARS, MAX_PREVIEW_DESCRIPTION_CHARS, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_SITE_CHARS,
+    MAX_PREVIEW_TITLE_CHARS, find_links, is_link,
+};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     ServerMessage, Stream, display_name, valid_name,

@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use harmony_protocol::RoomId;
@@ -20,6 +20,10 @@ const TUNNEL_TIMEOUT: Duration = Duration::from_secs(40);
 const CHECK_PREPARING: Duration = Duration::from_secs(5);
 const CHECK_READY: Duration = Duration::from_secs(30);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a fresh link keeps "getting ready" after it first works: the
+/// sites that build link previews (WhatsApp, Discord…) ask other
+/// resolvers, which may not know the new name yet, and do not ask again.
+const READY_GRACE: Duration = Duration::from_secs(20);
 /// Public DNS-over-HTTPS resolvers, by address: the system resolver keeps a
 /// "does not exist" for a while, and the name may not resolve yet there.
 /// Either one finding the name is enough.
@@ -57,6 +61,17 @@ impl Relay {
         }
 
         let port = free_port()?;
+        let local = format!("http://127.0.0.1:{port}");
+        // The tunnel first: the server puts its public address in the
+        // invite page's preview card. Nothing reaches the tunnel before its
+        // name is published, and by then the server is up.
+        let (tunnel, public_url) = if env("HARMONY_NO_TUNNEL").is_some() {
+            (None, local.clone())
+        } else {
+            let (tunnel, public_url) = start_tunnel(&local).await?;
+            (Some(tunnel), public_url)
+        };
+
         // Only we may open a room there: whoever comes through the tunnel
         // can only join ours. The key never leaves this machine (the invite
         // is built from `public_url`).
@@ -65,6 +80,7 @@ impl Relay {
         signaling
             .env("HARMONY_BIND", format!("127.0.0.1:{port}"))
             .env("HARMONY_HOST_KEY", key.as_str())
+            .env("HARMONY_PUBLIC_URL", &public_url)
             .stdin(Stdio::null())
             .kill_on_drop(true);
         die_with_app(&mut signaling);
@@ -72,23 +88,13 @@ impl Relay {
             .spawn()
             .context("could not start harmony-signaling")?;
         let server = format!("ws://127.0.0.1:{port}/ws?key={}", key.as_str());
-        let local = format!("http://127.0.0.1:{port}");
 
-        if env("HARMONY_NO_TUNNEL").is_some() {
-            return Ok(Self {
-                server,
-                public_url: local,
-                local_url: None,
-                children: vec![signaling],
-            });
-        }
-
-        let (tunnel, public_url) = start_tunnel(&local).await?;
+        let local_url = tunnel.is_some().then_some(local);
         Ok(Self {
             server,
             public_url,
-            local_url: Some(local),
-            children: vec![signaling, tunnel],
+            local_url,
+            children: [Some(signaling), tunnel].into_iter().flatten().collect(),
         })
     }
 
@@ -178,6 +184,7 @@ pub async fn watch_link(public_url: String, report: impl Fn(LinkState)) {
     };
     let mut shown = None;
     let mut ever_ready = false;
+    let mut first_worked: Option<Instant> = None;
     // A single failed check after the link worked may be a hiccup.
     let mut failures = 0u32;
     loop {
@@ -186,6 +193,15 @@ pub async fn watch_link(public_url: String, report: impl Fn(LinkState)) {
         // to our tunnel (seen: HTTP 530 for ~8 s): still getting ready.
         if state == LinkState::NotResponding && !ever_ready {
             state = LinkState::Preparing;
+        }
+        if state == LinkState::Ready && !ever_ready {
+            let first = first_worked.get_or_insert_with(|| {
+                tracing::info!("invite link answers; held back while the name spreads");
+                Instant::now()
+            });
+            if first.elapsed() < READY_GRACE {
+                state = LinkState::Preparing;
+            }
         }
         ever_ready |= state == LinkState::Ready;
         if state == LinkState::NotResponding && shown == Some(LinkState::Ready) {
@@ -307,7 +323,7 @@ fn dns_answers(body: &[u8]) -> Option<Vec<IpAddr>> {
     )
 }
 
-fn http_client() -> reqwest::ClientBuilder {
+pub(crate) fn http_client() -> reqwest::ClientBuilder {
     // reqwest brings no crypto provider of its own. Building a rustls
     // config installs the process-wide one from rustls' features (ring
     // only, see the workspace), as the signaling client gets it.
@@ -403,10 +419,58 @@ mod tests {
     async fn opens_a_reachable_room() {
         let relay = Relay::start().await.expect("relay starts");
         assert!(relay.public_url.ends_with(".trycloudflare.com"));
+        // The invite page's card points at the public address (asked here
+        // through the local address, once the server is up: the tunnel
+        // itself is tested below).
+        let local = relay.local_url.clone().expect("a local address");
+        let client = http_client().build().expect("client");
+        let room = RoomId::random().expect("room id");
+        let mut tries = 0;
+        let page = loop {
+            match client
+                .get(format!("{local}/s/{}", room.as_str()))
+                .send()
+                .await
+            {
+                Ok(response) => break response.text().await.expect("page text"),
+                Err(err) if tries < 50 => {
+                    tries += 1;
+                    eprintln!("server not up yet: {err}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(err) => panic!("invite page: {err}"),
+            }
+        };
+        let image = format!("{}/preview.png", relay.public_url);
+        assert!(
+            page.contains(&format!(r#"<meta property="og:image" content="{image}">"#)),
+            "{page}"
+        );
+        let picture = client
+            .get(format!("{local}/preview.png"))
+            .send()
+            .await
+            .expect("preview picture");
+        assert_eq!(picture.headers()["content-type"], "image/png");
+
+        // A new name can take minutes to exist; asking the system for it
+        // before then would cache its absence.
+        let host = relay.public_url.trim_start_matches("https://").to_owned();
+        let checker = http_client().build().expect("client");
+        let started = std::time::Instant::now();
+        while check_link(&checker, &host).await != LinkState::Ready {
+            assert!(
+                started.elapsed() < Duration::from_secs(15 * 60),
+                "the link never worked"
+            );
+            tokio::time::sleep(CHECK_PREPARING).await;
+        }
         let wss = relay.public_url.replacen("https://", "wss://", 1) + "/ws";
         harmony_protocol::client::connect(&wss)
             .await
             .expect("signaling reachable through the tunnel");
+
+        relay.stop().await;
     }
 
     #[test]

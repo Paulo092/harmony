@@ -15,6 +15,9 @@ pub struct Config {
     /// connection to `/ws?key=<this>` may open a room (role `host`); anyone
     /// else can only join one. Unset: anyone may open a room.
     host_key: Option<String>,
+    /// The address people reach this server at (`https://…`, no trailing
+    /// slash), for the invite's preview card. Unset: the card has no picture.
+    pub public_url: Option<String>,
 }
 
 pub struct TurnConfig {
@@ -28,7 +31,8 @@ const DEFAULT_STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 impl Config {
     /// Reads `HARMONY_BIND`, `HARMONY_STUN_URLS`, `HARMONY_TURN_URLS`,
-    /// `HARMONY_TURN_SECRET`, `HARMONY_TURN_TTL_SECS` and `HARMONY_HOST_KEY`.
+    /// `HARMONY_TURN_SECRET`, `HARMONY_TURN_TTL_SECS`, `HARMONY_HOST_KEY` and
+    /// `HARMONY_PUBLIC_URL`.
     pub fn from_env() -> anyhow::Result<Self> {
         let bind = var("HARMONY_BIND")
             .unwrap_or_else(|| "127.0.0.1:8080".into())
@@ -63,11 +67,15 @@ impl Config {
         if host_key.is_some() {
             tracing::info!("only the holder of the host key may open a room");
         }
+        let public_url = var("HARMONY_PUBLIC_URL")
+            .map(|url| url.trim_end_matches('/').to_owned())
+            .filter(|url| public_url_ok(url));
         Ok(Self {
             bind,
             stun_urls,
             turn,
             host_key,
+            public_url,
         })
     }
 
@@ -126,6 +134,19 @@ fn list(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether `url` can go into the invite page as is: `http(s)://` and no
+/// characters that would break out of an HTML attribute.
+fn public_url_ok(url: &str) -> bool {
+    let ok = (url.starts_with("https://") || url.starts_with("http://"))
+        && url
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._~:/[]@%".contains(c));
+    if !ok {
+        tracing::warn!("HARMONY_PUBLIC_URL ignored: not a plain http(s) address");
+    }
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +157,21 @@ mod tests {
             stun_urls: Vec::new(),
             turn: None,
             host_key: host_key.map(str::to_owned),
+            public_url: None,
+        }
+    }
+
+    #[test]
+    fn public_url_must_be_plain() {
+        assert!(public_url_ok("https://a-b.trycloudflare.com"));
+        assert!(public_url_ok("http://127.0.0.1:8080"));
+        for bad in [
+            "ftp://a.com",
+            "https://a.com\"><script>",
+            "https://a.com/'x",
+            "https://a b.com",
+        ] {
+            assert!(!public_url_ok(bad), "{bad}");
         }
     }
 

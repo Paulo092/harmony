@@ -7,15 +7,16 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use adw::prelude::*;
 use gtk::glib::subclass::prelude::ObjectSubclassIsExt;
 use gtk::{gdk, gdk_pixbuf, gio, glib};
+use harmony_media::game::Playing;
 use harmony_media::profile::Profile;
 use harmony_media::session::VoiceEvent;
 use harmony_media::voice::Speaker;
-use harmony_protocol::{Card, PeerId, ProfilePart, check_profile_image};
+use harmony_protocol::{Card, PeerId, ProfilePart, check_game_cover, check_profile_image};
 
 use crate::card::Look;
 
@@ -64,6 +65,11 @@ struct Face {
     avatars: Vec<(glib::WeakRef<gtk::Box>, bool)>,
     /// Names in the chat, shown in the profile's colour.
     names: Vec<glib::WeakRef<gtk::Widget>>,
+    /// The game they play now, since when, and its cover.
+    game: Option<String>,
+    game_started: Option<Instant>,
+    game_cover: Option<gdk::Paintable>,
+    game_cover_bytes: Option<glib::Bytes>,
 }
 
 impl Face {
@@ -331,6 +337,26 @@ pub(crate) fn generation(who: Who) -> u64 {
     with_face(who, |face| face.generation)
 }
 
+/// What `who` plays now (`None`: nothing); shown on their profile card.
+pub(crate) fn set_playing(who: Who, playing: Option<&Playing>) {
+    with_face(who, |face| {
+        face.generation += 1;
+        face.game = playing.map(|p| p.name.clone());
+        face.game_started = playing.and_then(|p| p.started);
+        let bytes = playing.and_then(|p| p.cover.clone());
+        if face.game_cover_bytes != bytes {
+            face.game_cover = bytes.as_ref().and_then(|data| {
+                check_game_cover(data).ok()?;
+                gdk::Texture::from_bytes(data)
+                    .inspect_err(|err| tracing::debug!("game cover: {err}"))
+                    .ok()
+                    .map(|t| t.upcast())
+            });
+            face.game_cover_bytes = bytes;
+        }
+    });
+}
+
 /// `peer` left the room.
 pub(crate) fn forget(peer: PeerId) {
     FACES.with_borrow_mut(|faces| faces.remove(&Who::Peer(peer)));
@@ -339,6 +365,7 @@ pub(crate) fn forget(peer: PeerId) {
 /// Out of the room: only our own face stays.
 pub(crate) fn forget_everyone() {
     FACES.with_borrow_mut(|faces| faces.retain(|who, _| *who == Who::Me));
+    set_playing(Who::Me, None);
     with_face(Who::Me, |face| {
         face.speaking = false;
         play_or_hold(face);
@@ -706,13 +733,16 @@ pub(crate) fn look(who: Who) -> Option<Look> {
 /// now. With `card_button`, and a collectible card in their profile, a
 /// shining "Ver cartão" that shows it large.
 pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
-    let (name, bio, color, banner, collectible) = with_face(who, |face| {
+    let (name, bio, color, banner, collectible, game) = with_face(who, |face| {
         (
             face.name.clone(),
             face.bio.clone(),
             face.color,
             face.banner.clone(),
             face.card.clone(),
+            face.game
+                .clone()
+                .map(|name| (name, face.game_cover.clone(), face.game_started)),
         )
     });
     let card = gtk::Box::builder()
@@ -765,6 +795,9 @@ pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
     if !bio.is_empty() {
         texts.append(&paragraph(&bio, &["harmony-profile-bio"]));
     }
+    if let Some((game, cover, started)) = game {
+        texts.append(&game_row(&game, cover, started));
+    }
     if let Some(collectible) = collectible.filter(|_| card_button) {
         let button = crate::card::view_button(collectible.holo, color, move || look(who));
         button.set_margin_top(4);
@@ -772,6 +805,69 @@ pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
     }
     card.append(&texts);
     card
+}
+
+/// "Jogando" with the game's name, cover and time played (kept up to
+/// date while shown), for the profile card.
+fn game_row(game: &str, cover: Option<gdk::Paintable>, started: Option<Instant>) -> gtk::Box {
+    let row = gtk::Box::builder()
+        .spacing(10)
+        .css_classes(["harmony-game"])
+        .build();
+    match cover {
+        Some(cover) => {
+            let picture = Cover::new(92, 43);
+            picture.set_paintable(Some(cover));
+            picture.set_overflow(gtk::Overflow::Hidden);
+            picture.add_css_class("harmony-game-cover");
+            picture.set_valign(gtk::Align::Center);
+            row.append(&picture);
+        }
+        None => {
+            let icon = gtk::Image::from_icon_name("input-gaming-symbolic");
+            icon.set_pixel_size(24);
+            icon.add_css_class("harmony-game-icon");
+            row.append(&icon);
+        }
+    }
+    let texts = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .build();
+    texts.append(&label("JOGANDO", &["harmony-section"]));
+    let name = paragraph(game, &["harmony-game-name"]);
+    name.set_lines(2);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    texts.append(&name);
+    if let Some(started) = started {
+        let time = label(
+            &played_for(started.elapsed()),
+            &["harmony-muted", "harmony-small"],
+        );
+        let shown = time.downgrade();
+        glib::timeout_add_seconds_local(20, move || {
+            let Some(time) = shown.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            time.set_text(&played_for(started.elapsed()));
+            glib::ControlFlow::Continue
+        });
+        texts.append(&time);
+    }
+    row.append(&texts);
+    row
+}
+
+/// "há 25 min", "há 2 h 5 min": how long a game has been played.
+fn played_for(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    match (hours, minutes) {
+        (0, 0) => "começou agora".to_owned(),
+        (0, m) => format!("há {m} min"),
+        (h, 0) => format!("há {h} h"),
+        (h, m) => format!("há {h} h {m} min"),
+    }
 }
 
 /// A click on `widget` opens `who`'s card beside it (and is not passed on:
@@ -822,4 +918,18 @@ pub(crate) fn opens_card(widget: &impl IsA<gtk::Widget>, who: Who) {
         popover.popup();
     });
     widget.add_controller(click);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_how_long_a_game_is_played() {
+        let at = |secs| played_for(Duration::from_secs(secs));
+        assert_eq!(at(59), "começou agora");
+        assert_eq!(at(25 * 60 + 30), "há 25 min");
+        assert_eq!(at(2 * 3600), "há 2 h");
+        assert_eq!(at(2 * 3600 + 5 * 60), "há 2 h 5 min");
+    }
 }

@@ -36,6 +36,8 @@ struct Line {
     avatar: gtk::Box,
     name: gtk::Label,
     status: gtk::Label,
+    /// "Jogando X".
+    game: gtk::Label,
     live: gtk::Label,
     muted: gtk::Image,
 }
@@ -49,6 +51,8 @@ impl Line {
         let name = label(name, &[]);
         let status = label("", &["harmony-muted", "harmony-small"]);
         status.set_visible(false);
+        let game = label("", &["harmony-small", "harmony-game-line"]);
+        game.set_visible(false);
         let texts = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .valign(gtk::Align::Center)
@@ -56,6 +60,7 @@ impl Line {
             .build();
         texts.append(&name);
         texts.append(&status);
+        texts.append(&game);
         let live = live_badge();
         live.set_tooltip_text(Some("Transmitindo a tela"));
         live.set_visible(false);
@@ -73,8 +78,20 @@ impl Line {
             avatar,
             name,
             status,
+            game,
             live,
             muted,
+        }
+    }
+
+    fn set_game(&self, game: Option<&str>) {
+        match game {
+            Some(game) => {
+                self.game.set_label(&format!("Jogando {game}"));
+                self.game.set_tooltip_text(Some(&format!("Jogando {game}")));
+                self.game.set_visible(true);
+            }
+            None => self.game.set_visible(false),
         }
     }
 
@@ -301,6 +318,18 @@ impl VoicePanel {
     /// Everyone's connection, for the summary at the bottom.
     pub fn links(&self) -> Vec<Link> {
         self.rows.borrow().values().map(|p| p.link.get()).collect()
+    }
+
+    /// "Jogando X" under the name; `None` is ourselves.
+    pub fn set_game(&self, peer: Option<PeerId>, game: Option<&str>) {
+        match peer {
+            None => self.own.line.set_game(game),
+            Some(peer) => {
+                if let Some(person) = self.rows.borrow().get(&peer) {
+                    person.line.set_game(game);
+                }
+            }
+        }
     }
 
     /// The "AO VIVO" tag; `None` is ourselves.

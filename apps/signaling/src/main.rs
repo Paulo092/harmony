@@ -45,6 +45,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/ws", get(ws::handler))
         .route("/s/{room}", get(invite::page))
+        .route("/preview.png", get(invite::preview))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state);
 

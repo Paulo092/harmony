@@ -24,15 +24,16 @@ use gst::prelude::*;
 use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError, SignalingSender};
 use harmony_protocol::{
-    ChatError, ChatMessage, ClientMessage, ErrorCode, MAX_FILE_BYTES, PeerId, PeerInfo, Role,
-    RoomId, RoomIdError, ServerMessage, check_file_size, image_info, invite_from_link,
-    signaling_url_from_invite,
+    ChatError, ChatMessage, ClientMessage, ErrorCode, MAX_FILE_BYTES, MAX_PREVIEW_IMAGE_BYTES,
+    PeerId, PeerInfo, ProfileImage, Role, RoomId, RoomIdError, ServerMessage, check_file_size,
+    image_info, invite_from_link, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until};
 
 use crate::chat::{ChatIncoming, Outbox};
 use crate::clip::is_video;
+use crate::game::{self, Games, Playing};
 use crate::ice::WebrtcIce;
 use crate::mesh::Mesh;
 use crate::profile::{self, Profile, Profiles};
@@ -139,6 +140,23 @@ pub enum SessionControl {
     },
     /// Our profile, sent to everyone now and to whoever comes later.
     SetProfile(Box<Profile>),
+    /// The preview of a link in a text we just sent (fetched by the app),
+    /// for everyone in the room.
+    SendLinkPreview(Box<LinkPreview>),
+    /// What we are playing now (`None`: nothing), for everyone in the room
+    /// now and whoever comes later.
+    SetPlaying(Option<Box<Playing>>),
+}
+
+/// What a link leads to, shown under the message that has it. `image` is a
+/// small PNG or JPEG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub site: String,
+    pub image: Option<glib::Bytes>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +232,12 @@ pub enum RoomEvent {
         peer: PeerId,
         profile: Box<Profile>,
         complete: bool,
+    },
+    /// What someone plays (`peer`: `None` for ourselves; `playing`: `None`
+    /// when nothing): again when the cover arrives or the game changes.
+    Playing {
+        peer: Option<PeerId>,
+        playing: Option<Box<Playing>>,
     },
 }
 
@@ -313,6 +337,72 @@ pub enum ChatEvent {
         from: PeerId,
         id: u32,
     },
+    /// The preview of a link in a message `from` sent (`None`: ourselves),
+    /// with its picture if it came.
+    LinkPreview {
+        from: Option<PeerId>,
+        preview: Box<LinkPreview>,
+    },
+}
+
+/// Sends the preview of a link in a text we sent, its picture kept in
+/// `outbox` for whoever asks for it; returns what to show here. `None`: not
+/// a preview anyone could show (see [`ChatMessage::link_preview`]).
+fn send_link_preview(
+    preview: LinkPreview,
+    outbox: &Outbox,
+    send: impl FnOnce(&ChatMessage) -> usize,
+) -> Option<ChatEvent> {
+    let image = preview.image.as_ref().filter(|data| {
+        data.len() as u64 <= MAX_PREVIEW_IMAGE_BYTES && image_info(data).is_some_and(|i| i.fits())
+    });
+    let announced = image.map(|data| ProfileImage {
+        id: outbox.add(data.clone()),
+        size: data.len() as u64,
+        sha256: profile::sha256(data),
+    });
+    let message = match ChatMessage::link_preview(
+        &preview.url,
+        &preview.title,
+        &preview.description,
+        &preview.site,
+        announced,
+    ) {
+        Ok(message) => message,
+        Err(err) => {
+            tracing::debug!(url = %preview.url, "no preview for this link: {err}");
+            return None;
+        }
+    };
+    send(&message);
+    let ChatMessage::LinkPreview {
+        url,
+        title,
+        description,
+        site,
+        ..
+    } = message
+    else {
+        return None;
+    };
+    Some(ChatEvent::LinkPreview {
+        from: None,
+        preview: Box::new(LinkPreview {
+            url,
+            title,
+            description,
+            site,
+            image: image.cloned(),
+        }),
+    })
+}
+
+/// Whether a link preview's picture is the one announced: same size and
+/// hash, and a picture small enough to show.
+fn link_image_ok(image: &ProfileImage, data: &glib::Bytes) -> bool {
+    data.len() as u64 == image.size
+        && profile::sha256(data) == image.sha256
+        && image_info(data).is_some_and(|i| i.fits())
 }
 
 /// A file size for people (pt-BR): "830 bytes", "12 KB", "1,5 MB".
@@ -401,6 +491,14 @@ pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<S
         ),
         ChatEvent::FileFailed { from, id } => {
             format!("(arquivo #{id} de {} não veio)", name(from))
+        }
+        ChatEvent::LinkPreview { preview, .. } => {
+            let title = if preview.title.is_empty() {
+                &preview.description
+            } else {
+                &preview.title
+            };
+            format!("  ↳ {title}")
         }
     })
 }
@@ -723,6 +821,12 @@ struct Room {
     /// Our profile, as announced.
     own_profile: Option<ChatMessage>,
     profiles: Profiles,
+    /// Link previews whose picture we asked for: shown when it comes (or
+    /// without it, if it does not).
+    link_images: HashMap<(PeerId, u32), (LinkPreview, ProfileImage)>,
+    /// What we play, as announced.
+    own_playing: Option<game::Announced>,
+    games: Games,
 }
 
 /// One stay in the room, between joining and leaving (or dropping out).
@@ -758,6 +862,9 @@ impl Room {
             outbox: Arc::default(),
             own_profile: None,
             profiles: Profiles::default(),
+            link_images: HashMap::new(),
+            own_playing: None,
+            games: Games::default(),
         }
     }
 
@@ -1053,9 +1160,41 @@ impl Room {
                 if let Some(ours) = &self.own_profile {
                     stay.mesh.send_chat_to(peer, ours);
                 }
+                if let Some(ours) = &self.own_playing {
+                    stay.mesh.send_chat_to(peer, &ours.message());
+                }
                 // Pictures we could not ask for before their files channel
                 // opened.
                 self.fetch_profile(stay, peer);
+                self.fetch_game(stay, peer);
+                return;
+            }
+            ChatIncoming::Message {
+                from,
+                message: ChatMessage::Playing { game },
+            } => {
+                let playing = self.games.announced(from, game);
+                self.emit(RoomEvent::Playing {
+                    peer: Some(from),
+                    playing: playing.map(Box::new),
+                });
+                self.fetch_game(stay, from);
+                return;
+            }
+            ChatIncoming::Progress { from, id, .. } if self.games.is_fetching(from, id) => {
+                return;
+            }
+            ChatIncoming::Complete { from, id, data } if self.games.is_fetching(from, id) => {
+                if let Some(playing) = self.games.arrived(from, id, data) {
+                    self.emit(RoomEvent::Playing {
+                        peer: Some(from),
+                        playing: Some(Box::new(playing)),
+                    });
+                }
+                return;
+            }
+            ChatIncoming::Failed { from, id } if self.games.failed(from, id) => {
+                tracing::info!(%from, id, "a game cover did not come");
                 return;
             }
             ChatIncoming::Progress { from, id, .. } if self.profiles.is_fetching(from, id) => {
@@ -1070,6 +1209,65 @@ impl Room {
             ChatIncoming::Failed { from, id } if self.profiles.failed(from, id) => {
                 tracing::info!(%from, id, "a profile picture did not come");
                 return;
+            }
+            ChatIncoming::Message {
+                from,
+                message:
+                    ChatMessage::LinkPreview {
+                        url,
+                        title,
+                        description,
+                        site,
+                        image,
+                    },
+            } => {
+                let preview = LinkPreview {
+                    url,
+                    title,
+                    description,
+                    site,
+                    image: None,
+                };
+                match image {
+                    Some(image) if stay.mesh.request_file(from, image.id, image.size) => {
+                        self.link_images.insert((from, image.id), (preview, image));
+                        return;
+                    }
+                    _ => ChatEvent::LinkPreview {
+                        from: Some(from),
+                        preview: Box::new(preview),
+                    },
+                }
+            }
+            ChatIncoming::Progress { from, id, .. }
+                if self.link_images.contains_key(&(from, id)) =>
+            {
+                return;
+            }
+            ChatIncoming::Complete { from, id, data }
+                if self.link_images.contains_key(&(from, id)) =>
+            {
+                let Some((mut preview, image)) = self.link_images.remove(&(from, id)) else {
+                    return;
+                };
+                if link_image_ok(&image, &data) {
+                    preview.image = Some(data);
+                } else {
+                    tracing::warn!(%from, id, "a link preview's picture does not match");
+                }
+                ChatEvent::LinkPreview {
+                    from: Some(from),
+                    preview: Box::new(preview),
+                }
+            }
+            ChatIncoming::Failed { from, id } if self.link_images.contains_key(&(from, id)) => {
+                let Some((preview, _)) = self.link_images.remove(&(from, id)) else {
+                    return;
+                };
+                ChatEvent::LinkPreview {
+                    from: Some(from),
+                    preview: Box::new(preview),
+                }
             }
             ChatIncoming::Message {
                 from,
@@ -1116,6 +1314,15 @@ impl Room {
         });
     }
 
+    /// Asks `peer` for their game's cover, if we lack it.
+    fn fetch_game(&mut self, stay: &Stay, peer: PeerId) {
+        if let Some(wanted) = self.games.missing(peer)
+            && stay.mesh.request_file(peer, wanted.id, wanted.size)
+        {
+            self.games.fetching(peer, wanted.id);
+        }
+    }
+
     /// Asks `peer` for the pictures of their profile we lack.
     fn fetch_profile(&mut self, stay: &Stay, peer: PeerId) {
         for wanted in self.profiles.missing(peer) {
@@ -1131,6 +1338,15 @@ impl Room {
                 let message = profile::announce(&ours, &self.outbox);
                 stay.mesh.send_chat(&message);
                 self.own_profile = Some(message);
+            }
+            SessionControl::SetPlaying(playing) => {
+                let announced = game::announce(playing.as_deref(), &self.outbox);
+                stay.mesh.send_chat(&announced.message());
+                self.own_playing = Some(announced);
+                self.emit(RoomEvent::Playing {
+                    peer: None,
+                    playing,
+                });
             }
             SessionControl::SetMuted(muted) => {
                 self.muted = muted;
@@ -1148,6 +1364,13 @@ impl Room {
             SessionControl::SendFile { name, data } => {
                 let event = send_file(&name, data, &self.outbox, |m| stay.mesh.send_chat(m));
                 self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::SendLinkPreview(preview) => {
+                if let Some(event) =
+                    send_link_preview(*preview, &self.outbox, |m| stay.mesh.send_chat(m))
+                {
+                    self.emit(RoomEvent::Chat(event));
+                }
             }
             SessionControl::RequestFile { from, id, size } => {
                 if !stay.mesh.request_file(from, id, size) {
@@ -1314,6 +1537,8 @@ impl Room {
     fn left(&mut self, stay: &mut Stay, peer: PeerId) {
         self.speaking.forget(peer);
         self.profiles.forget(peer);
+        self.link_images.retain(|(from, _), _| *from != peer);
+        self.games.forget(peer);
         stay.reached.remove(&peer);
         if stay.sharers.remove(&peer) {
             self.emit(RoomEvent::Sharing {
@@ -1622,6 +1847,68 @@ mod tests {
             code: ErrorCode::RoomNotFound,
             message: String::new(),
         })));
+    }
+
+    #[test]
+    fn link_previews_keep_their_picture_for_whoever_asks() {
+        let outbox = Outbox::default();
+        // An 8×6 orange PNG.
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 6,
+            8, 2, 0, 0, 0, 113, 103, 72, 172, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 252, 95,
+            37, 197, 128, 13, 48, 97, 21, 165, 147, 4, 0, 237, 251, 1, 159, 232, 161, 232, 254, 0,
+            0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let png = glib::Bytes::from_static(PNG);
+        let mut sent = Vec::new();
+        let event = send_link_preview(
+            LinkPreview {
+                url: "https://a.com/x".into(),
+                title: " Título ".into(),
+                description: String::new(),
+                site: "A".into(),
+                image: Some(png.clone()),
+            },
+            &outbox,
+            |m| {
+                sent.push(m.clone());
+                1
+            },
+        );
+        let Some(ChatEvent::LinkPreview {
+            from: None,
+            preview,
+        }) = event
+        else {
+            panic!("no preview shown: {event:?}");
+        };
+        assert_eq!(preview.title, "Título");
+        assert_eq!(preview.image.as_ref(), Some(&png));
+        let [
+            ChatMessage::LinkPreview {
+                image: Some(image), ..
+            },
+        ] = &sent[..]
+        else {
+            panic!("not sent: {sent:?}");
+        };
+        assert!(link_image_ok(image, &png));
+        assert_eq!(outbox.get(image.id).as_deref(), Some(&png[..]));
+        assert!(!link_image_ok(image, &glib::Bytes::from_static(b"other")));
+
+        // Not a link, or nothing to show: nothing sent.
+        let none = send_link_preview(
+            LinkPreview {
+                url: "ftp://a.com".into(),
+                title: "x".into(),
+                description: String::new(),
+                site: String::new(),
+                image: None,
+            },
+            &outbox,
+            |_| panic!("sent"),
+        );
+        assert_eq!(none, None);
     }
 
     #[test]

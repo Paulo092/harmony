@@ -203,6 +203,16 @@ button.harmony-collapse {
   margin-top: 2px;
 }
 .harmony-file progressbar trough, .harmony-file progressbar progress { min-height: 4px; }
+/* A link's preview under the message: a card with a bar in the accent. */
+.harmony-link-preview {
+  background-color: #24252b;
+  border-radius: 8px;
+  border-left: 3px solid @accent_bg_color;
+  padding: 8px 12px 10px 10px;
+  margin-top: 2px;
+}
+label.harmony-link-title { font-weight: 600; }
+label.harmony-link-title link { color: @accent_color; }
 button.harmony-picture {
   padding: 0;
   margin-top: 2px;
@@ -234,6 +244,16 @@ popover.harmony-profile-popover > contents { padding: 0; border-radius: 12px; }
 .harmony-avatar.harmony-profile-avatar { box-shadow: 0 0 0 5px #1e1f24; }
 .harmony-profile-avatar label { font-size: 32px; }
 .harmony-profile-bio { color: #d6d7dc; }
+/* "Jogando X": in the sidebar under the name, and on the profile card. */
+label.harmony-game-line { color: #3dd68c; }
+.harmony-game {
+  background-color: alpha(#000000, 0.22);
+  border-radius: 8px;
+  padding: 8px;
+}
+.harmony-game-cover { border-radius: 4px; }
+.harmony-game-icon { color: #3dd68c; }
+label.harmony-game-name { font-weight: 600; }
 .harmony-profile-preview { margin: 6px 0 18px 0; }
 textview.harmony-bio-field, textview.harmony-bio-field text { background-color: transparent; }
 .harmony-bio-box { background-color: #24252b; border-radius: 8px; padding: 10px 12px; }

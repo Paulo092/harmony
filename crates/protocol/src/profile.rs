@@ -61,8 +61,13 @@ pub struct ProfileImage {
 
 impl ProfileImage {
     fn valid(&self, part: ProfilePart) -> bool {
+        self.valid_up_to(part.max_bytes())
+    }
+
+    /// A plausible announcement of a picture of at most `max` bytes.
+    pub(crate) fn valid_up_to(&self, max: u64) -> bool {
         self.size > 0
-            && self.size <= part.max_bytes()
+            && self.size <= max
             && self.sha256.len() == 64
             && self
                 .sha256
@@ -102,14 +107,23 @@ pub fn check_profile_image(
     part: ProfilePart,
     bytes: &[u8],
 ) -> Result<ProfileImageInfo, ProfileImageError> {
+    check_image(bytes, part.max_bytes(), part.max_size())
+}
+
+/// Whether `bytes` is a PNG, JPEG or GIF of at most `max_bytes` and
+/// `max_w` × `max_h`, and an animation of at most [`MAX_ANIMATION_FRAMES`].
+pub(crate) fn check_image(
+    bytes: &[u8],
+    max_bytes: u64,
+    (max_w, max_h): (u32, u32),
+) -> Result<ProfileImageInfo, ProfileImageError> {
     let info = image_info(bytes).ok_or(ProfileImageError::NotAPicture)?;
     if info.format == ImageFormat::WebP || !info.fits() {
         return Err(ProfileImageError::NotAPicture);
     }
-    if bytes.len() as u64 > part.max_bytes() {
-        return Err(ProfileImageError::TooLarge(part.max_bytes()));
+    if bytes.len() as u64 > max_bytes {
+        return Err(ProfileImageError::TooLarge(max_bytes));
     }
-    let (max_w, max_h) = part.max_size();
     if info.width > max_w || info.height > max_h {
         return Err(ProfileImageError::TooBig(max_w, max_h));
     }

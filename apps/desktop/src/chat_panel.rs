@@ -1,5 +1,6 @@
-//! The room's chat: messages (plain text, never markup), pictures and files,
-//! and an entry. Nothing is kept after the session; who joins later does not
+//! The room's chat: messages (plain text, never markup, except the
+//! `http(s)://` links we find in it and make clickable), link previews,
+//! pictures and files, and an entry. Nothing is kept after the session; who joins later does not
 //! see earlier messages.
 //!
 //! Files come in through the attach button, by dropping them on the chat or
@@ -11,15 +12,16 @@
 //! downloaded ([`crate::clip_view`]); anything else stays a file to save.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use harmony_media::clip::is_video;
-use harmony_media::session::{ChatEvent, SessionControl, file_size};
-use harmony_protocol::{MAX_FILE_BYTES, MAX_TEXT_CHARS, PeerId, image_info};
+use harmony_media::session::{ChatEvent, LinkPreview, SessionControl, file_size};
+use harmony_protocol::{MAX_FILE_BYTES, MAX_TEXT_CHARS, PeerId, find_links, image_info, is_link};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::clip_view::{self, Player};
@@ -37,6 +39,19 @@ const PICTURE_HEIGHT: f64 = 260.0;
 const PASTED_NAME: &str = "imagem.png";
 /// Width of a file's card.
 const FILE_CARD_WIDTH: i32 = 280;
+/// Widest a link's preview gets.
+const LINK_CARD_WIDTH: i32 = 420;
+/// Messages with links that a preview may still come for.
+const LINK_SLOTS: usize = 50;
+
+/// A message with links, where their preview goes when it comes.
+struct LinkSlot {
+    /// `None`: ourselves.
+    author: Option<PeerId>,
+    urls: Vec<String>,
+    slot: gtk::Box,
+    filled: bool,
+}
 
 /// The last message shown, while the next one may still join its group.
 struct Group {
@@ -143,6 +158,7 @@ struct Inner {
     names: RefCell<HashMap<PeerId, String>>,
     group: RefCell<Option<Group>>,
     files: RefCell<HashMap<FileKey, FileView>>,
+    link_slots: RefCell<VecDeque<LinkSlot>>,
 }
 
 #[derive(Clone)]
@@ -210,6 +226,7 @@ impl ChatPanel {
             names: RefCell::default(),
             group: RefCell::default(),
             files: RefCell::default(),
+            link_slots: RefCell::default(),
         });
 
         // Closures hold the panel weakly: its widgets hold the closures.
@@ -282,7 +299,9 @@ impl ChatPanel {
             ChatEvent::Sent { text, delivered } => {
                 let note = (*delivered == 0).then_some(NOBODY);
                 inner.message(None, text, note);
+                inner.fetch_preview(text);
             }
+            ChatEvent::LinkPreview { from, preview } => inner.add_link_preview(*from, preview),
             ChatEvent::Rejected { reason } => inner.notice(reason),
             ChatEvent::Received { from, text } => inner.message(Some(*from), text, None),
             ChatEvent::FileSent {
@@ -359,7 +378,64 @@ impl Inner {
         let body = paragraph(text, &[]);
         body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         body.set_selectable(true);
-        self.add_to_group(author, &body, note);
+        let links = find_links(text);
+        if links.is_empty() {
+            self.add_to_group(author, &body, note);
+            return;
+        }
+        body.set_markup(&linked_markup(text, &links));
+        opens_links(&body);
+        // The preview, when it comes, goes right under the text.
+        let slot = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        slot.append(&body);
+        self.add_to_group(author, &slot, note);
+        let mut slots = self.link_slots.borrow_mut();
+        slots.push_back(LinkSlot {
+            author,
+            urls: links.into_iter().map(|r| text[r].to_owned()).collect(),
+            slot,
+            filled: false,
+        });
+        while slots.len() > LINK_SLOTS {
+            slots.pop_front();
+        }
+    }
+
+    /// Fetches the preview of the first link in a text we sent; the session
+    /// sends it to the room and shows it here too. Not if the settings say
+    /// no: the link goes alone.
+    fn fetch_preview(&self, text: &str) {
+        if !crate::settings::sound().link_previews {
+            return;
+        }
+        let Some(url) = find_links(text).first().map(|r| text[r.clone()].to_owned()) else {
+            return;
+        };
+        let controls = self.controls.clone();
+        crate::runtime().spawn(async move {
+            if let Some(preview) = crate::link_preview::fetch(&url).await {
+                let _ = controls.send(SessionControl::SendLinkPreview(Box::new(preview)));
+            }
+        });
+    }
+
+    /// Puts a preview under the latest message of `author` with its link
+    /// (one preview per message).
+    fn add_link_preview(&self, author: Option<PeerId>, preview: &LinkPreview) {
+        let mut slots = self.link_slots.borrow_mut();
+        let Some(slot) = slots
+            .iter_mut()
+            .rev()
+            .find(|s| s.author == author && !s.filled && s.urls.contains(&preview.url))
+        else {
+            return;
+        };
+        slot.filled = true;
+        slot.slot.append(&link_card(preview));
+        self.follow(author.is_none());
     }
 
     /// Adds `child` under `author`'s latest header, or under a new one.
@@ -927,6 +1003,83 @@ fn fit_preview(frame: &adw::Clamp, paintable: &gdk::Paintable) {
     if let Some(picture) = frame.child() {
         picture.set_height_request((height * scale).round().max(1.0) as i32);
     }
+}
+
+/// `text` as Pango markup: everything escaped, the `links` (ranges of
+/// [`find_links`]) as `<a>`.
+fn linked_markup(text: &str, links: &[Range<usize>]) -> String {
+    let mut markup = String::new();
+    let mut at = 0;
+    for link in links {
+        markup.push_str(&glib::markup_escape_text(&text[at..link.start]));
+        let url = glib::markup_escape_text(&text[link.clone()]);
+        markup.push_str(&format!("<a href=\"{url}\" title=\"{url}\">{url}</a>"));
+        at = link.end;
+    }
+    markup.push_str(&glib::markup_escape_text(&text[at..]));
+    markup
+}
+
+/// Clicking a link in `label` opens it in the browser (only `http(s)`).
+fn opens_links(label: &gtk::Label) {
+    label.connect_activate_link(|label, uri| {
+        if is_link(uri) {
+            let window = label.root().and_downcast::<gtk::Window>();
+            gtk::UriLauncher::new(uri).launch(window.as_ref(), gio::Cancellable::NONE, |result| {
+                if let Err(err) = result {
+                    tracing::warn!("cannot open a link: {err}");
+                }
+            });
+        }
+        glib::Propagation::Stop
+    });
+}
+
+/// A link's preview: site, title (a link too), description and picture.
+fn link_card(preview: &LinkPreview) -> adw::Clamp {
+    let card = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .css_classes(["harmony-link-preview"])
+        .build();
+    if !preview.site.is_empty() {
+        card.append(&label(&preview.site, &["harmony-muted", "harmony-small"]));
+    }
+    if !preview.title.is_empty() {
+        let title = paragraph("", &["harmony-link-title"]);
+        let url = glib::markup_escape_text(&preview.url);
+        title.set_markup(&format!(
+            "<a href=\"{url}\" title=\"{url}\">{}</a>",
+            glib::markup_escape_text(&preview.title)
+        ));
+        opens_links(&title);
+        card.append(&title);
+    }
+    if !preview.description.is_empty() {
+        let description = paragraph(&preview.description, &["harmony-muted", "harmony-small"]);
+        description.set_lines(3);
+        description.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        card.append(&description);
+    }
+    if let Some(data) = &preview.image
+        && image_info(data).is_some_and(|i| i.fits())
+    {
+        match gdk::Texture::from_bytes(data) {
+            Ok(texture) => {
+                let picture = self::preview(texture.upcast_ref(), &preview.title);
+                picture.set_margin_top(4);
+                picture.set_halign(gtk::Align::Start);
+                card.append(&picture);
+            }
+            Err(err) => tracing::debug!("link preview picture: {err}"),
+        }
+    }
+    adw::Clamp::builder()
+        .child(&card)
+        .maximum_size(LINK_CARD_WIDTH)
+        .tightening_threshold(LINK_CARD_WIDTH)
+        .halign(gtk::Align::Start)
+        .build()
 }
 
 /// Keeps the view at the bottom while `stick` holds, as content grows (a

@@ -6,6 +6,7 @@ pub mod chat;
 pub mod check;
 pub mod clip;
 pub mod encoder;
+pub mod game;
 pub mod ice;
 pub mod mesh;
 pub mod music;
