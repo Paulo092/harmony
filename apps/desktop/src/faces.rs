@@ -22,6 +22,9 @@ use crate::card::Look;
 
 use crate::widgets::{initial, label, paragraph, person_color, readable, text_on};
 
+/// Widest text line on a profile card, in average characters: the card is
+/// 300 pixels wide.
+const MAX_CARD_TEXT_CHARS: i32 = 24;
 /// Shortest pause between frames: some GIFs say 0.
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
 /// How often a paused animation checks whether to move again.
@@ -821,7 +824,7 @@ pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
         texts.append(&label("Você", &["harmony-muted", "harmony-small"]));
     }
     if !bio.is_empty() {
-        texts.append(&paragraph(&bio, &["harmony-profile-bio"]));
+        texts.append(&fits_card(paragraph(&bio, &["harmony-profile-bio"])));
     }
     if let Some((game, cover, started)) = game {
         texts.append(&game_row(&game, cover, started));
@@ -866,7 +869,8 @@ fn game_row(game: &str, cover: Option<gdk::Paintable>, started: Option<Instant>)
         .valign(gtk::Align::Center)
         .build();
     texts.append(&label("JOGANDO", &["harmony-section"]));
-    let name = paragraph(game, &["harmony-game-name"]);
+    let name = fits_card(paragraph(game, &["harmony-game-name"]));
+    name.set_tooltip_text(Some(game));
     name.set_lines(2);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     texts.append(&name);
@@ -905,18 +909,31 @@ fn music_row(track: &Track) -> gtk::Box {
         .valign(gtk::Align::Center)
         .build();
     texts.append(&label("OUVINDO", &["harmony-section"]));
-    let title = paragraph(&track.title, &["harmony-game-name"]);
+    let title = fits_card(paragraph(&track.title, &["harmony-game-name"]));
+    title.set_tooltip_text(Some(&track.title));
     title.set_lines(2);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     texts.append(&title);
     if !track.artist.is_empty() {
-        let artist = paragraph(&track.artist, &["harmony-muted", "harmony-small"]);
+        let artist = fits_card(paragraph(
+            &track.artist,
+            &["harmony-muted", "harmony-small"],
+        ));
         artist.set_lines(1);
         artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
         texts.append(&artist);
     }
     row.append(&texts);
     row
+}
+
+/// `label` wraps within the card's width instead of widening the card: a
+/// wrapping label asks for its whole text on one line unless told
+/// otherwise (seen with a long song title).
+fn fits_card(label: gtk::Label) -> gtk::Label {
+    label.set_max_width_chars(MAX_CARD_TEXT_CHARS);
+    label.set_hexpand(true);
+    label
 }
 
 /// "há 25 min", "há 2 h 5 min": how long a game has been played.
