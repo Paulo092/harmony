@@ -9,6 +9,7 @@ pub mod encoder;
 pub mod game;
 pub mod ice;
 pub mod mesh;
+pub mod mixer;
 pub mod music;
 mod peer;
 pub mod profile;

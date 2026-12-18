@@ -20,6 +20,7 @@ const TIPS: &[&str] = &[
     "Passe o mouse sobre um cartão para ver o brilho holográfico.",
     "Os cartões de quem você encontra ficam na sua Coleção, na tela inicial.",
     "No seu perfil você escolhe foto, fundo, cor e o padrão holográfico do seu cartão.",
+    "O jogo desta tela continua depois: é só clicar no botão de jogos, no alto da sala.",
     "\"Recolher\" esconde as transmissões e deixa mais espaço para o chat.",
 ];
 

@@ -12,6 +12,7 @@ mod clip_view;
 mod collection;
 mod collection_view;
 mod faces;
+mod games;
 mod link_preview;
 mod listening;
 mod logfile;

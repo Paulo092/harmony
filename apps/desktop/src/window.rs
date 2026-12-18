@@ -234,6 +234,10 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     set_margins(&mic_list, 16, 24);
     let collection = crate::collection_view::home_entry(&ui.nav);
     set_margins(&collection, 16, 24);
+    let games = crate::games::home_entry(&ui.nav);
+    games.set_margin_bottom(16);
+    games.set_margin_start(24);
+    games.set_margin_end(24);
 
     // ---- join
     let link_entry = gtk::Entry::builder()
@@ -277,6 +281,7 @@ fn home_page(ui: &Ui, link: Option<&str>) -> adw::NavigationPage {
     panel.append(&mic_list);
     panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&collection);
+    panel.append(&games);
     panel.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     panel.append(&sides);
     let footnote = paragraph(

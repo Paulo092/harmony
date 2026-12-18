@@ -19,6 +19,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::chat_panel::ChatPanel;
 use crate::faces::{self, Who};
+use crate::games::{self, EchoView, GamesPanel};
 use crate::profile;
 use crate::relay::LinkState;
 use crate::room::{self, RoomOptions, RoomUpdate};
@@ -31,6 +32,8 @@ use crate::window::{
     AudioControls, Ui, clamped, column, row, set_margins, unreachable_explanation,
 };
 
+const CHAT: &str = "chat";
+const GAMES: &str = "games";
 const STAGE_HINT: &str = "hint";
 const STAGE_VIDEO: &str = "video";
 const THUMB_WIDTH: i32 = 144;
@@ -75,6 +78,13 @@ struct Room {
     voice: VoicePanel,
     summary: Summary,
     chat: ChatPanel,
+    /// Over the chat's area: the chat, or the games.
+    lower: gtk::Stack,
+    chat_title: gtk::Label,
+    games: Rc<GamesPanel>,
+    games_button: gtk::ToggleButton,
+    /// In the empty chat, while there is nobody to talk to.
+    wait_game: Rc<EchoView>,
     /// In the chat while it is empty.
     hint_title: gtk::Label,
     hint_text: gtk::Label,
@@ -311,12 +321,24 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     chat.placeholder.append(&hint_title);
     chat.placeholder.append(&hint_text);
     chat.placeholder.append(&copy_invite);
+    let wait_game = EchoView::new({
+        let ui = ui.clone();
+        move || ui.toast("Jogo pausado. Continue quando quiser pelo botão de jogos.")
+    });
+    wait_game.root.set_margin_top(8);
+    chat.placeholder.append(&wait_game.root);
     chat.placeholder.append(&tip);
+
+    let games = GamesPanel::new();
+    // No animation: whatever goes away pauses its game at once.
+    let lower = gtk::Stack::new();
+    lower.add_named(&chat.root, Some(CHAT));
+    lower.add_named(&games.root, Some(GAMES));
 
     let paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
         .start_child(&stage_area)
-        .end_child(&chat.root)
+        .end_child(&lower)
         .resize_start_child(false)
         .shrink_start_child(false)
         .shrink_end_child(false)
@@ -343,6 +365,12 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     header.pack_start(&subtitle);
     header.pack_end(&crate::settings::sound_button());
     header.pack_end(&ui.log_button());
+    let games_button = gtk::ToggleButton::builder()
+        .icon_name(games::ICON)
+        .tooltip_text("Jogos rápidos")
+        .css_classes(["flat"])
+        .build();
+    header.pack_end(&games_button);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&main));
@@ -470,6 +498,11 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         voice,
         summary,
         chat,
+        lower,
+        chat_title,
+        games,
+        games_button: games_button.clone(),
+        wait_game,
         hint_title,
         hint_text,
         tip,
@@ -541,6 +574,25 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         room.collapsed.set(!room.collapsed.get());
         room.refresh_stage();
     }));
+    games_button.connect_toggled({
+        let room = Rc::downgrade(&room);
+        move |button| {
+            if let Some(room) = room.upgrade() {
+                room.show_games(button.is_active());
+            }
+        }
+    });
+    // Ready for the space bar, as soon as the page is there.
+    page.connect_shown({
+        let room = Rc::downgrade(&room);
+        move |_| {
+            if let Some(room) = room.upgrade()
+                && room.wait_game.root.is_mapped()
+            {
+                room.wait_game.focus();
+            }
+        }
+    });
     leave.connect_clicked({
         let ui = ui.clone();
         move |button| {
@@ -692,7 +744,10 @@ impl Room {
                 sounds::play(if self.reconnecting.replace(false) {
                     Sound::Reconnected
                 } else {
-                    self.chat.focus_entry();
+                    // Our own room: nobody to talk to yet, the game stays.
+                    if me != host && !self.games_button.is_active() {
+                        self.chat.focus_entry();
+                    }
                     Sound::YouJoined
                 });
                 if self.advise_headphones.replace(false) {
@@ -854,8 +909,8 @@ impl Room {
                 };
                 if let Some(text) = shown {
                     sounds::play(Sound::Message);
-                    // Full screen hides the chat.
-                    if self.immersive.get() {
+                    // Full screen and the games hide the chat.
+                    if self.immersive.get() || self.games_button.is_active() {
                         self.ui.toast(&text);
                     }
                 }
@@ -933,6 +988,32 @@ impl Room {
         self.refresh_hint();
     }
 
+    /// The games in the chat's place, or the chat again.
+    fn show_games(&self, show: bool) {
+        // Before the pages change: the one that comes shows the run as it is
+        // left, and there is no notice that it stopped.
+        let playing = self.wait_game.pause();
+        self.games.pause();
+        self.lower
+            .set_visible_child_name(if show { GAMES } else { CHAT });
+        self.chat_title.set_label(if show {
+            "Jogos rápidos"
+        } else {
+            "Chat da sala"
+        });
+        self.subtitle.set_visible(!show);
+        self.games_button.set_tooltip_text(Some(if show {
+            "Voltar ao chat"
+        } else {
+            "Jogos rápidos"
+        }));
+        if show {
+            self.games.open(playing);
+        } else {
+            self.chat.focus_entry();
+        }
+    }
+
     /// Still getting in, or our invite link is not ready yet: the hint
     /// shows the time spent and tips.
     fn waiting(&self) -> bool {
@@ -998,8 +1079,14 @@ impl Room {
         if let Some(text) = text {
             self.hint_text.set_label(&text);
         }
+        // The game, until there is somebody to talk to.
+        let play = self.me.get().is_none() || alone;
+        if !play && self.wait_game.has_focus() {
+            self.chat.focus_entry();
+        }
+        self.wait_game.root.set_visible(play);
         let waiting = self.waiting();
-        self.tip.set_visible(waiting);
+        self.tip.set_visible(waiting && !self.wait_game.playing());
         if waiting {
             self.tip
                 .set_label(&tip_text(self.tips.at(self.tip_step.get())));
@@ -1344,7 +1431,7 @@ impl Room {
                 }
             }
             self.toolbar.set_reveal_top_bars(!immersive);
-            self.chat.root.set_visible(!immersive);
+            self.lower.set_visible(!immersive);
             self.collapse.set_visible(!immersive);
         }
 
