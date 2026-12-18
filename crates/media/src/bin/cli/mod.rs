@@ -59,6 +59,7 @@ pub fn print_events(
     tokio::spawn(async move {
         let mut names: HashMap<PeerId, String> = HashMap::new();
         let mut games: HashMap<PeerId, String> = HashMap::new();
+        let mut songs: HashMap<PeerId, String> = HashMap::new();
         let mut files: HashMap<(PeerId, u32), String> = HashMap::new();
         let name_of = |names: &HashMap<PeerId, String>, peer: PeerId| {
             names
@@ -90,6 +91,7 @@ pub fn print_events(
                 RoomEvent::PeerLeft { peer } => {
                     println!("{} saiu.", name_of(&names, peer));
                     games.remove(&peer);
+                    songs.remove(&peer);
                 }
                 RoomEvent::PeerConnected { peer } => {
                     println!("Conectado direto a {}.", name_of(&names, peer));
@@ -167,6 +169,28 @@ pub fn print_events(
                     };
                 }
                 RoomEvent::Playing { peer: None, .. } => {}
+                RoomEvent::Listening {
+                    peer: Some(peer),
+                    track,
+                } => {
+                    let song = track.map(|t| match t.artist.as_str() {
+                        "" => t.title,
+                        artist => format!("{} — {artist}", t.title),
+                    });
+                    if songs.get(&peer) != song.as_ref() {
+                        match &song {
+                            Some(song) => {
+                                println!("{} está ouvindo {song}.", name_of(&names, peer));
+                            }
+                            None => println!("{} parou de ouvir música.", name_of(&names, peer)),
+                        }
+                    }
+                    match song {
+                        Some(song) => songs.insert(peer, song),
+                        None => songs.remove(&peer),
+                    };
+                }
+                RoomEvent::Listening { peer: None, .. } => {}
                 RoomEvent::Voice(event) => tracing::info!(?event, "voice"),
                 RoomEvent::Chat(event) => {
                     if let Some(line) = chat_line(&event, &names) {

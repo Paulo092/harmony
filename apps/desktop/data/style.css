@@ -254,6 +254,9 @@ label.harmony-game-line { color: #3dd68c; }
 .harmony-game-cover { border-radius: 4px; }
 .harmony-game-icon { color: #3dd68c; }
 label.harmony-game-name { font-weight: 600; }
+/* "Ouvindo X", the same way. */
+label.harmony-music-line { color: #b49cff; }
+.harmony-music-icon { color: #b49cff; }
 .harmony-profile-preview { margin: 6px 0 18px 0; }
 textview.harmony-bio-field, textview.harmony-bio-field text { background-color: transparent; }
 .harmony-bio-box { background-color: #24252b; border-radius: 8px; padding: 10px 12px; }

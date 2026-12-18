@@ -16,7 +16,7 @@ use harmony_media::game::Playing;
 use harmony_media::profile::Profile;
 use harmony_media::session::VoiceEvent;
 use harmony_media::voice::Speaker;
-use harmony_protocol::{Card, PeerId, ProfilePart, check_game_cover, check_profile_image};
+use harmony_protocol::{Card, PeerId, ProfilePart, Track, check_game_cover, check_profile_image};
 
 use crate::card::Look;
 
@@ -70,6 +70,8 @@ struct Face {
     game_started: Option<Instant>,
     game_cover: Option<gdk::Paintable>,
     game_cover_bytes: Option<glib::Bytes>,
+    /// The song they listen to now.
+    music: Option<Track>,
 }
 
 impl Face {
@@ -288,6 +290,20 @@ pub(crate) fn set_profile(who: Who, profile: &Profile) {
                 }
                 face.generation += 1;
                 play_or_hold(face);
+                // Seen once: the sidebar kept the initial while the card had
+                // the picture. This tells, next time, where it stopped.
+                tracing::info!(
+                    ?who,
+                    ?part,
+                    shown = face.avatar.is_some(),
+                    sidebar = face.voice_avatar.is_some(),
+                    places = face
+                        .avatars
+                        .iter()
+                        .filter(|(w, _)| w.upgrade().is_some())
+                        .count(),
+                    "profile picture decoded"
+                );
                 true
             });
             if current && part == ProfilePart::Avatar {
@@ -357,6 +373,16 @@ pub(crate) fn set_playing(who: Who, playing: Option<&Playing>) {
     });
 }
 
+/// The song `who` listens to (`None`: none); shown on their profile card.
+pub(crate) fn set_listening(who: Who, track: Option<&Track>) {
+    with_face(who, |face| {
+        if face.music.as_ref() != track {
+            face.generation += 1;
+            face.music = track.cloned();
+        }
+    });
+}
+
 /// `peer` left the room.
 pub(crate) fn forget(peer: PeerId) {
     FACES.with_borrow_mut(|faces| faces.remove(&Who::Peer(peer)));
@@ -366,6 +392,7 @@ pub(crate) fn forget(peer: PeerId) {
 pub(crate) fn forget_everyone() {
     FACES.with_borrow_mut(|faces| faces.retain(|who, _| *who == Who::Me));
     set_playing(Who::Me, None);
+    set_listening(Who::Me, None);
     with_face(Who::Me, |face| {
         face.speaking = false;
         play_or_hold(face);
@@ -733,7 +760,7 @@ pub(crate) fn look(who: Who) -> Option<Look> {
 /// now. With `card_button`, and a collectible card in their profile, a
 /// shining "Ver cartão" that shows it large.
 pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
-    let (name, bio, color, banner, collectible, game) = with_face(who, |face| {
+    let (name, bio, color, banner, collectible, game, music) = with_face(who, |face| {
         (
             face.name.clone(),
             face.bio.clone(),
@@ -743,6 +770,7 @@ pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
             face.game
                 .clone()
                 .map(|name| (name, face.game_cover.clone(), face.game_started)),
+            face.music.clone(),
         )
     });
     let card = gtk::Box::builder()
@@ -797,6 +825,9 @@ pub(crate) fn card(who: Who, card_button: bool) -> gtk::Box {
     }
     if let Some((game, cover, started)) = game {
         texts.append(&game_row(&game, cover, started));
+    }
+    if let Some(track) = music {
+        texts.append(&music_row(&track));
     }
     if let Some(collectible) = collectible.filter(|_| card_button) {
         let button = crate::card::view_button(collectible.holo, color, move || look(who));
@@ -853,6 +884,36 @@ fn game_row(game: &str, cover: Option<gdk::Paintable>, started: Option<Instant>)
             glib::ControlFlow::Continue
         });
         texts.append(&time);
+    }
+    row.append(&texts);
+    row
+}
+
+/// "Ouvindo" with the song and its artist, for the profile card.
+fn music_row(track: &Track) -> gtk::Box {
+    let row = gtk::Box::builder()
+        .spacing(10)
+        .css_classes(["harmony-game"])
+        .build();
+    let icon = gtk::Image::from_icon_name("audio-x-generic-symbolic");
+    icon.set_pixel_size(24);
+    icon.add_css_class("harmony-music-icon");
+    icon.set_valign(gtk::Align::Center);
+    row.append(&icon);
+    let texts = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .build();
+    texts.append(&label("OUVINDO", &["harmony-section"]));
+    let title = paragraph(&track.title, &["harmony-game-name"]);
+    title.set_lines(2);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    texts.append(&title);
+    if !track.artist.is_empty() {
+        let artist = paragraph(&track.artist, &["harmony-muted", "harmony-small"]);
+        artist.set_lines(1);
+        artist.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        texts.append(&artist);
     }
     row.append(&texts);
     row

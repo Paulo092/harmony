@@ -9,7 +9,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use harmony_media::session::{SessionControl, VoiceEvent};
 use harmony_media::voice::Speaker;
-use harmony_protocol::PeerId;
+use harmony_protocol::{PeerId, Track};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::faces::{self, Who};
@@ -20,6 +20,10 @@ use crate::window::{row, set_margins};
 const MIC_ICON: &str = "audio-input-microphone-symbolic";
 const MUTED_ICON: &str = "microphone-sensitivity-muted-symbolic";
 const SPEAKING: &str = "speaking";
+/// Size of the avatars in the list of people.
+const AVATAR: i32 = 28;
+/// The left padding of a person's row (`.harmony-person` in the CSS).
+const PERSON_PADDING: i32 = 8;
 
 /// The direct connection with someone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,8 @@ struct Line {
     status: gtk::Label,
     /// "Jogando X".
     game: gtk::Label,
+    /// "Ouvindo X".
+    music: gtk::Label,
     live: gtk::Label,
     muted: gtk::Image,
 }
@@ -46,13 +52,16 @@ impl Line {
     fn new(name: &str, peer: Option<PeerId>) -> Self {
         let who = Who::from(peer);
         faces::set_name(who, name);
-        let avatar = faces::voice_avatar(who, name, 28);
+        let avatar = faces::voice_avatar(who, name, AVATAR);
         faces::opens_card(&avatar, who);
         let name = label(name, &[]);
         let status = label("", &["harmony-muted", "harmony-small"]);
         status.set_visible(false);
         let game = label("", &["harmony-small", "harmony-game-line"]);
         game.set_visible(false);
+        let music = label("", &["harmony-small", "harmony-music-line"]);
+        music.set_visible(false);
+        music.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let texts = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .valign(gtk::Align::Center)
@@ -61,6 +70,7 @@ impl Line {
         texts.append(&name);
         texts.append(&status);
         texts.append(&game);
+        texts.append(&music);
         let live = live_badge();
         live.set_tooltip_text(Some("Transmitindo a tela"));
         live.set_visible(false);
@@ -79,8 +89,24 @@ impl Line {
             name,
             status,
             game,
+            music,
             live,
             muted,
+        }
+    }
+
+    fn set_music(&self, track: Option<&Track>) {
+        match track {
+            Some(track) => {
+                self.music.set_label(&format!("Ouvindo {}", track.title));
+                let full = match track.artist.as_str() {
+                    "" => format!("Ouvindo {}", track.title),
+                    artist => format!("Ouvindo {}, de {artist}", track.title),
+                };
+                self.music.set_tooltip_text(Some(&full));
+                self.music.set_visible(true);
+            }
+            None => self.music.set_visible(false),
         }
     }
 
@@ -252,6 +278,18 @@ impl VoicePanel {
             return;
         }
         let line = Line::new(name, Some(peer));
+        // The avatar opens the profile card, so it lies on top of the
+        // button instead of inside it: inside, GTK 4.14 (the AppImage's)
+        // also toggled the volume, whatever the avatar's click claimed.
+        line.content.remove(&line.avatar);
+        line.content.prepend(
+            &gtk::Box::builder()
+                .width_request(AVATAR)
+                .height_request(AVATAR)
+                .build(),
+        );
+        line.avatar.set_halign(gtk::Align::Start);
+        line.avatar.set_margin_start(PERSON_PADDING);
         // Opens right under the row, not in a popover (see `panel_dialog`).
         let volume = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 2.0, 0.05);
         volume.set_value(1.0);
@@ -279,7 +317,9 @@ impl VoicePanel {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .build();
-        root.append(&button);
+        let overlay = gtk::Overlay::builder().child(&button).build();
+        overlay.add_overlay(&line.avatar);
+        root.append(&overlay);
         root.append(&revealer);
         self.people.append(&root);
         self.rows.borrow_mut().insert(
@@ -327,6 +367,18 @@ impl VoicePanel {
             Some(peer) => {
                 if let Some(person) = self.rows.borrow().get(&peer) {
                     person.line.set_game(game);
+                }
+            }
+        }
+    }
+
+    /// "Ouvindo X" under someone's name; `None` is ourselves.
+    pub fn set_music(&self, peer: Option<PeerId>, track: Option<&Track>) {
+        match peer {
+            None => self.own.line.set_music(track),
+            Some(peer) => {
+                if let Some(person) = self.rows.borrow().get(&peer) {
+                    person.line.set_music(track);
                 }
             }
         }

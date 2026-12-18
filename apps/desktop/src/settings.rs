@@ -41,6 +41,8 @@ pub(crate) struct SoundSettings {
     /// Links we send in the chat go with a preview, which means visiting
     /// their page ([`crate::link_preview`]).
     pub(crate) link_previews: bool,
+    /// The room sees the song we listen to ([`crate::listening`]).
+    pub(crate) show_music: bool,
 }
 
 impl Default for SoundSettings {
@@ -54,6 +56,7 @@ impl Default for SoundSettings {
             accent: None,
             show_game: true,
             link_previews: true,
+            show_music: true,
         }
     }
 }
@@ -131,6 +134,7 @@ fn load() -> SoundSettings {
         sound.animate_when_speaking = keys.boolean(LOOK, "animate-only-speaking").unwrap_or(false);
         sound.show_game = keys.boolean(PRIVACY, "show-game").unwrap_or(true);
         sound.link_previews = keys.boolean(PRIVACY, "link-previews").unwrap_or(true);
+        sound.show_music = keys.boolean(PRIVACY, "show-music").unwrap_or(true);
         sound.accent = keys
             .string(LOOK, "accent")
             .ok()
@@ -179,6 +183,7 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_boolean(LOOK, "animate-only-speaking", sound.animate_when_speaking);
     keys.set_boolean(PRIVACY, "show-game", sound.show_game);
     keys.set_boolean(PRIVACY, "link-previews", sound.link_previews);
+    keys.set_boolean(PRIVACY, "show-music", sound.show_music);
     match sound.accent {
         Some(accent) => keys.set_string(LOOK, "accent", &format!("#{accent:06x}")),
         // Not there is fine.
@@ -304,6 +309,21 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             ..sound()
         });
     });
+    let (show_music_row, show_music) = switch_row(
+        "Mostrar na sala a música que estou ouvindo",
+        current.show_music,
+    );
+    show_music_row.set_tooltip_text(Some(
+        "Vale para qualquer player que aparece nos controles de mídia do sistema (Spotify, \
+         navegador…). Só vão o nome da música e o artista.",
+    ));
+    content.append(&show_music_row);
+    show_music.connect_active_notify(|switch| {
+        set_sound(SoundSettings {
+            show_music: switch.is_active(),
+            ..sound()
+        });
+    });
     let (link_previews_row, link_previews) =
         switch_row("Mostrar prévia dos links que envio", current.link_previews);
     link_previews_row.set_tooltip_text(Some(
@@ -371,6 +391,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         default_accent.downgrade(),
         show_game.downgrade(),
         link_previews.downgrade(),
+        show_music.downgrade(),
     );
     watch_sound(move |s| {
         let (
@@ -383,6 +404,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             Some(default_accent),
             Some(show_game),
             Some(link_previews),
+            Some(show_music),
         ) = (
             weak.0.upgrade(),
             weak.1.upgrade(),
@@ -393,6 +415,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             weak.6.upgrade(),
             weak.7.upgrade(),
             weak.8.upgrade(),
+            weak.9.upgrade(),
         )
         else {
             return false;
@@ -401,6 +424,7 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
         when_speaking.set_active(s.animate_when_speaking);
         show_game.set_active(s.show_game);
         link_previews.set_active(s.link_previews);
+        show_music.set_active(s.show_music);
         let shown = s.accent.unwrap_or(DEFAULT_ACCENT);
         if from_rgba(&accent.rgba()) != shown {
             accent.set_rgba(&rgba(shown));

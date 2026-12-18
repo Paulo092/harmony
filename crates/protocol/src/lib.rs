@@ -15,6 +15,7 @@ pub mod client;
 mod game;
 mod image;
 mod link;
+mod listening;
 mod messages;
 mod profile;
 mod room_id;
@@ -32,6 +33,7 @@ pub use link::{
     MAX_LINK_CHARS, MAX_PREVIEW_DESCRIPTION_CHARS, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_SITE_CHARS,
     MAX_PREVIEW_TITLE_CHARS, find_links, is_link,
 };
+pub use listening::{MAX_TRACK_ARTIST_CHARS, MAX_TRACK_TITLE_CHARS, Track};
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     ServerMessage, Stream, display_name, valid_name,

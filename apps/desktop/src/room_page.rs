@@ -170,6 +170,13 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         !show_game.is_closed()
     });
     crate::runtime().spawn(crate::playing::follow(controls.clone(), shown));
+    // And the song we listen to, the same way.
+    let (show_music, shown) = tokio::sync::watch::channel(crate::settings::sound().show_music);
+    crate::settings::watch_sound(move |s| {
+        show_music.send_if_modified(|shown| std::mem::replace(shown, s.show_music) != s.show_music);
+        !show_music.is_closed()
+    });
+    crate::runtime().spawn(crate::listening::follow(controls.clone(), shown));
 
     // ---- stage
     let picture = gtk::Picture::builder()
@@ -812,6 +819,10 @@ impl Room {
             RoomEvent::Voice(event) => {
                 faces::voice(&event);
                 self.voice.update(&event);
+            }
+            RoomEvent::Listening { peer, track } => {
+                faces::set_listening(Who::from(peer), track.as_ref());
+                self.voice.set_music(peer, track.as_ref());
             }
             RoomEvent::Playing { peer, playing } => {
                 faces::set_playing(Who::from(peer), playing.as_deref());

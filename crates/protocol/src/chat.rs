@@ -19,6 +19,7 @@ use crate::link::{
     MAX_PREVIEW_DESCRIPTION_CHARS, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_SITE_CHARS,
     MAX_PREVIEW_TITLE_CHARS, clean_line, is_link,
 };
+use crate::listening::Track;
 use crate::profile::{ProfileImage, ProfilePart, checked_color, clean_bio};
 
 /// Label of the data channel carrying [`ChatMessage`]s.
@@ -106,6 +107,13 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         game: Option<Game>,
     },
+    /// From 1.5: the song the sender is listening to (`None`: none, or it
+    /// stopped). Sent like [`ChatMessage::Playing`]. Earlier versions
+    /// ignore it.
+    Listening {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<Track>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -172,6 +180,13 @@ impl ChatMessage {
         }
     }
 
+    /// What we are listening to, cleaned up (see [`Track`]).
+    pub fn listening(track: Option<Track>) -> Self {
+        Self::Listening {
+            track: Track::checked(track),
+        }
+    }
+
     /// What we are playing, cleaned up (see [`Game`]).
     pub fn playing(game: Option<Game>) -> Self {
         Self::Playing {
@@ -234,6 +249,7 @@ impl ChatMessage {
                 image,
             } => Self::link_preview(&url, &title, &description, &site, image),
             Self::Playing { game } => Ok(Self::playing(game)),
+            Self::Listening { track } => Ok(Self::listening(track)),
             other => Ok(other),
         }
     }

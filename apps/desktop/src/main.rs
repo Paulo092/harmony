@@ -13,6 +13,7 @@ mod collection;
 mod collection_view;
 mod faces;
 mod link_preview;
+mod listening;
 mod logfile;
 mod playing;
 mod profile;

@@ -25,8 +25,8 @@ use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError, SignalingSender};
 use harmony_protocol::{
     ChatError, ChatMessage, ClientMessage, ErrorCode, MAX_FILE_BYTES, MAX_PREVIEW_IMAGE_BYTES,
-    PeerId, PeerInfo, ProfileImage, Role, RoomId, RoomIdError, ServerMessage, check_file_size,
-    image_info, invite_from_link, signaling_url_from_invite,
+    PeerId, PeerInfo, ProfileImage, Role, RoomId, RoomIdError, ServerMessage, Track,
+    check_file_size, image_info, invite_from_link, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until};
@@ -146,6 +146,9 @@ pub enum SessionControl {
     /// What we are playing now (`None`: nothing), for everyone in the room
     /// now and whoever comes later.
     SetPlaying(Option<Box<Playing>>),
+    /// The song we are listening to now (`None`: none), for everyone in the
+    /// room now and whoever comes later.
+    SetListening(Option<Track>),
 }
 
 /// What a link leads to, shown under the message that has it. `image` is a
@@ -238,6 +241,12 @@ pub enum RoomEvent {
     Playing {
         peer: Option<PeerId>,
         playing: Option<Box<Playing>>,
+    },
+    /// The song someone listens to (`peer`: `None` for ourselves;
+    /// `track`: `None` when none).
+    Listening {
+        peer: Option<PeerId>,
+        track: Option<Track>,
     },
 }
 
@@ -826,6 +835,8 @@ struct Room {
     link_images: HashMap<(PeerId, u32), (LinkPreview, ProfileImage)>,
     /// What we play, as announced.
     own_playing: Option<game::Announced>,
+    /// What we listen to, as sent (to resend to whoever comes).
+    own_listening: Option<ChatMessage>,
     games: Games,
 }
 
@@ -864,6 +875,7 @@ impl Room {
             profiles: Profiles::default(),
             link_images: HashMap::new(),
             own_playing: None,
+            own_listening: None,
             games: Games::default(),
         }
     }
@@ -1163,6 +1175,9 @@ impl Room {
                 if let Some(ours) = &self.own_playing {
                     stay.mesh.send_chat_to(peer, &ours.message());
                 }
+                if let Some(ours) = &self.own_listening {
+                    stay.mesh.send_chat_to(peer, ours);
+                }
                 // Pictures we could not ask for before their files channel
                 // opened.
                 self.fetch_profile(stay, peer);
@@ -1179,6 +1194,16 @@ impl Room {
                     playing: playing.map(Box::new),
                 });
                 self.fetch_game(stay, from);
+                return;
+            }
+            ChatIncoming::Message {
+                from,
+                message: ChatMessage::Listening { track },
+            } => {
+                self.emit(RoomEvent::Listening {
+                    peer: Some(from),
+                    track,
+                });
                 return;
             }
             ChatIncoming::Progress { from, id, .. } if self.games.is_fetching(from, id) => {
@@ -1347,6 +1372,17 @@ impl Room {
                     peer: None,
                     playing,
                 });
+            }
+            SessionControl::SetListening(track) => {
+                let message = ChatMessage::listening(track);
+                stay.mesh.send_chat(&message);
+                if let ChatMessage::Listening { track } = &message {
+                    self.emit(RoomEvent::Listening {
+                        peer: None,
+                        track: track.clone(),
+                    });
+                }
+                self.own_listening = Some(message);
             }
             SessionControl::SetMuted(muted) => {
                 self.muted = muted;
