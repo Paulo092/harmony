@@ -1,27 +1,140 @@
 //! Quick games, to play alone while a room opens or whenever: "Eco de
-//! Brasas" for now. Each game keeps its rules (no GTK, with tests) apart
-//! from its drawing. See "Jogos rápidos" in `docs/contexto.md`.
+//! Brasas" and "Hyperflare". Each keeps its rules (no GTK, with tests) apart
+//! from its drawing; what they share with the pages is [`view`]. See "Jogos
+//! rápidos" in `docs/contexto.md`.
 
 mod badge;
 mod draw;
 mod echo;
 mod echo_board;
-mod echo_view;
+mod echo_play;
+mod flare;
+mod flare_board;
+mod flare_play;
+mod icon;
 mod records;
 mod tones;
+mod view;
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
+use gtk::glib;
 
 use crate::widgets::{icon_button, label, text_button};
 use badge::{Badge, BadgeView};
-pub(crate) use echo_view::EchoView;
-use echo_view::{count_notes, thousands, under_way};
+use echo_play::{EchoPlay, count_notes};
+use flare_play::FlarePlay;
+use icon::GameIcon;
+use view::{GameView, Play, Status, thousands};
 
 pub(crate) const ICON: &str = "input-gaming-symbolic";
 const LIST: &str = "list";
 const GAME: &str = "game";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Game {
+    Echo,
+    Flare,
+}
+
+const GAMES: usize = Game::ALL.len();
+
+thread_local! {
+    static ECHO: Rc<EchoPlay> = Rc::new(EchoPlay::new());
+    static FLARE: Rc<FlarePlay> = Rc::new(FlarePlay::new());
+    /// The game of the last run.
+    static LAST: Cell<Game> = const { Cell::new(Game::Echo) };
+}
+
+impl Game {
+    const ALL: [Self; 2] = [Self::Echo, Self::Flare];
+
+    /// Its part of the records' file.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Echo => "eco-de-brasas",
+            Self::Flare => "hyperflare",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Echo => "Eco de Brasas",
+            Self::Flare => "Hyperflare",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Self::Echo => "Repita a sequência de luzes",
+            Self::Flare => "Limpe os asteroides, onda a onda",
+        }
+    }
+
+    /// The first run, the mark and the legend.
+    fn badges(self) -> [Badge; 3] {
+        match self {
+            Self::Echo => [Badge::FirstEcho, Badge::EmberMemory, Badge::EternalEcho],
+            Self::Flare => [Badge::FirstFlight, Badge::CleanBelt, Badge::Supernova],
+        }
+    }
+
+    /// How far a run gets to earn the last two.
+    fn marks(self) -> (u32, u32) {
+        match self {
+            Self::Echo => (30, 50),
+            Self::Flare => (10, 20),
+        }
+    }
+
+    /// What "how far" is called in the records' file.
+    fn reach_key(self) -> &'static str {
+        match self {
+            Self::Echo => "notes",
+            Self::Flare => "wave",
+        }
+    }
+
+    /// `None` before the first one.
+    fn record_text(self) -> Option<String> {
+        let record = records::of(self);
+        let points = thousands(record.points);
+        (record.points > 0).then(|| match self {
+            Self::Echo => format!(
+                "Recorde: {points} pontos · {}",
+                count_notes(record.reach as usize)
+            ),
+            Self::Flare => format!("Recorde: onda {} · {points} pontos", record.reach),
+        })
+    }
+
+    fn play(self) -> Rc<dyn Play> {
+        match self {
+            Self::Echo => ECHO.with(Rc::clone),
+            Self::Flare => FLARE.with(Rc::clone),
+        }
+    }
+
+    /// A run was started and can go on.
+    fn under_way(self) -> bool {
+        matches!(self.play().status(), Status::Running | Status::Paused)
+    }
+
+    /// It is the last one played, from now on.
+    fn played(self) {
+        LAST.set(self);
+    }
+}
+
+/// The run to go on with: the last one played, if it is not over.
+fn left_game() -> Option<Game> {
+    [LAST.get()]
+        .into_iter()
+        .chain(Game::ALL)
+        .find(|game| game.under_way())
+}
 
 /// Small random numbers (SplitMix64): games need no better, and tests can
 /// repeat them.
@@ -51,16 +164,80 @@ impl Rng {
     }
 }
 
+/// Where one of the games shows at a time.
+pub(crate) struct GameSpot {
+    pub(crate) root: gtk::Stack,
+    views: [Rc<GameView>; GAMES],
+    shown: Cell<Game>,
+}
+
+impl GameSpot {
+    /// With the run that was left, or else a game drawn at random.
+    /// `interrupted`: it went away with a game running.
+    pub(crate) fn new(interrupted: impl Fn() + 'static) -> Self {
+        let interrupted: Rc<dyn Fn()> = Rc::new(interrupted);
+        let views = Game::ALL.map(|game| GameView::new(game, interrupted.clone()));
+        // As tall as the game that shows, not as the tallest. No animation:
+        // the one that goes away pauses at once.
+        let root = gtk::Stack::builder().vhomogeneous(false).build();
+        for (game, view) in Game::ALL.iter().zip(&views) {
+            root.add_named(&view.root, Some(game.id()));
+        }
+        let drawn = glib::random_int_range(0, GAMES as i32);
+        let drawn = Game::ALL[usize::try_from(drawn).unwrap_or(0) % GAMES];
+        let spot = Self {
+            root,
+            views,
+            shown: Cell::new(drawn),
+        };
+        spot.show(left_game().unwrap_or(drawn));
+        spot
+    }
+
+    fn show(&self, game: Game) {
+        self.shown.set(game);
+        self.root.set_visible_child_name(game.id());
+    }
+
+    /// Changes to the run that was left elsewhere, if there is one.
+    pub(crate) fn follow(&self) {
+        if let Some(game) = left_game() {
+            self.show(game);
+        }
+    }
+
+    fn view(&self) -> &Rc<GameView> {
+        &self.views[self.shown.get() as usize]
+    }
+
+    pub(crate) fn playing(&self) -> bool {
+        self.view().playing()
+    }
+
+    pub(crate) fn focus(&self) {
+        self.view().focus();
+    }
+
+    pub(crate) fn has_focus(&self) -> bool {
+        self.view().has_focus()
+    }
+
+    /// Whether a run was really interrupted.
+    pub(crate) fn pause(&self) -> bool {
+        self.view().pause()
+    }
+}
+
 /// The list of games and the one being played, for a page or in the chat's
 /// place in a room.
 pub(crate) struct GamesPanel {
     pub(crate) root: gtk::Stack,
-    view: Rc<EchoView>,
+    spot: GameSpot,
 }
 
 impl GamesPanel {
     pub(crate) fn new() -> Rc<Self> {
-        let view = EchoView::new(|| {});
+        let spot = GameSpot::new(|| {});
         let list = gtk::ListBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .valign(gtk::Align::Start)
@@ -75,15 +252,15 @@ impl GamesPanel {
             .orientation(gtk::Orientation::Vertical)
             .build();
         game_page.append(&back);
-        view.root.set_vexpand(true);
-        game_page.append(&view.root);
+        spot.root.set_vexpand(true);
+        game_page.append(&spot.root);
         crate::window::set_margins(&game_page, 12, 16);
 
         // No animation: the page that goes away pauses its game at once.
         let root = gtk::Stack::builder().vexpand(true).build();
         root.add_named(&list_page, Some(LIST));
         root.add_named(&game_page, Some(GAME));
-        let panel = Rc::new(Self { root, view });
+        let panel = Rc::new(Self { root, spot });
         let weak = Rc::downgrade(&panel);
         back.connect_clicked(move |_| {
             if let Some(panel) = weak.upgrade() {
@@ -93,7 +270,9 @@ impl GamesPanel {
         let weak = Rc::downgrade(&panel);
         list.connect_map(move |list| {
             list.remove_all();
-            list.append(&game_row(weak.clone()));
+            for game in Game::ALL {
+                list.append(&game_row(game, weak.clone()));
+            }
         });
         panel
     }
@@ -101,50 +280,54 @@ impl GamesPanel {
     /// Shows the run that was left, if there is one, or else the list.
     /// `playing`: it was running until now, and goes straight on.
     pub(crate) fn open(&self, playing: bool) {
-        if !under_way() {
+        let Some(game) = left_game() else {
             self.root.set_visible_child_name(LIST);
             return;
-        }
-        self.root.set_visible_child_name(GAME);
-        self.view.focus();
+        };
+        self.open_game(game);
         if playing {
-            self.view.go();
+            self.spot.view().go();
         }
     }
 
     pub(crate) fn pause(&self) {
-        self.view.pause();
+        self.spot.pause();
     }
 
-    fn play(&self) {
+    fn open_game(&self, game: Game) {
+        self.spot.show(game);
         self.root.set_visible_child_name(GAME);
-        self.view.focus();
-        self.view.go();
+        self.spot.focus();
     }
 }
 
-/// "Eco de Brasas" in the list: its record, badges and "Jogar".
-fn game_row(panel: std::rc::Weak<GamesPanel>) -> gtk::ListBoxRow {
+/// A game in the list: its record, badges and "Jogar".
+fn game_row(game: Game, panel: std::rc::Weak<GamesPanel>) -> gtk::ListBoxRow {
     let content = gtk::Box::builder().spacing(16).build();
     crate::window::set_margins(&content, 14, 16);
+    content.append(&GameIcon::new(game, 56));
     let texts = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .valign(gtk::Align::Center)
         .hexpand(true)
         .spacing(4)
         .build();
-    texts.append(&label("Eco de Brasas", &["title-4"]));
-    texts.append(&label(&record_text(), &["harmony-muted"]));
-    let badges = badges(40);
+    texts.append(&label(game.name(), &["title-4"]));
+    let record = game.record_text();
+    let about = record.as_deref().unwrap_or(game.about());
+    texts.append(&label(about, &["harmony-muted"]));
+    let badges = badges(game, 40);
     badges.set_margin_top(4);
     badges.set_halign(gtk::Align::Start);
     texts.append(&badges);
     content.append(&texts);
-    let play = text_button(if under_way() { "Continuar" } else { "Jogar" }, true);
+    let paused = game.under_way();
+    let play = text_button(if paused { "Continuar" } else { "Jogar" }, true);
     play.set_valign(gtk::Align::Center);
     play.connect_clicked(move |_| {
         if let Some(panel) = panel.upgrade() {
-            panel.play();
+            panel.open_game(game);
+            panel.spot.view().go();
         }
     });
     content.append(&play);
@@ -155,23 +338,10 @@ fn game_row(panel: std::rc::Weak<GamesPanel>) -> gtk::ListBoxRow {
         .build()
 }
 
-fn record_text() -> String {
-    let record = records::echo();
-    if record.points == 0 {
-        "Repita a sequência de luzes".to_owned()
-    } else {
-        format!(
-            "Recorde: {} pontos · {}",
-            thousands(record.points),
-            count_notes(record.notes as usize)
-        )
-    }
-}
-
 /// The game's three badges, earned or not.
-fn badges(size: i32) -> gtk::Box {
+fn badges(game: Game, size: i32) -> gtk::Box {
     let row = gtk::Box::builder().spacing(8).build();
-    for (badge, earned) in Badge::ALL.into_iter().zip(records::echo().badges) {
+    for (badge, earned) in game.badges().into_iter().zip(records::of(game).badges) {
         row.append(&BadgeView::new(badge, earned, size));
     }
     row
@@ -198,7 +368,7 @@ pub(crate) fn home_entry(nav: &adw::NavigationView) -> gtk::ListBox {
             .build();
         texts.append(&label("Jogos rápidos", &["title-4"]));
         texts.append(&label(
-            if under_way() {
+            if left_game().is_some() {
                 "Você tem uma partida pausada"
             } else {
                 "Para jogar sozinho, quando quiser"
@@ -206,7 +376,11 @@ pub(crate) fn home_entry(nav: &adw::NavigationView) -> gtk::ListBox {
             &["harmony-muted"],
         ));
         content.append(&texts);
-        content.append(&badges(32));
+        let all = gtk::Box::builder().spacing(12).build();
+        for game in Game::ALL {
+            all.append(&badges(game, 32));
+        }
+        content.append(&all);
         let next = gtk::Image::from_icon_name("go-next-symbolic");
         next.add_css_class("harmony-muted");
         content.append(&next);

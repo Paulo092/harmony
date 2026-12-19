@@ -19,7 +19,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::chat_panel::ChatPanel;
 use crate::faces::{self, Who};
-use crate::games::{self, EchoView, GamesPanel};
+use crate::games::{self, GameSpot, GamesPanel};
 use crate::profile;
 use crate::relay::LinkState;
 use crate::room::{self, RoomOptions, RoomUpdate};
@@ -84,7 +84,7 @@ struct Room {
     games: Rc<GamesPanel>,
     games_button: gtk::ToggleButton,
     /// In the empty chat, while there is nobody to talk to.
-    wait_game: Rc<EchoView>,
+    wait_game: GameSpot,
     /// In the chat while it is empty.
     hint_title: gtk::Label,
     hint_text: gtk::Label,
@@ -321,7 +321,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     chat.placeholder.append(&hint_title);
     chat.placeholder.append(&hint_text);
     chat.placeholder.append(&copy_invite);
-    let wait_game = EchoView::new({
+    let wait_game = GameSpot::new({
         let ui = ui.clone();
         move || ui.toast("Jogo pausado. Continue quando quiser pelo botão de jogos.")
     });
@@ -994,6 +994,9 @@ impl Room {
         // left, and there is no notice that it stopped.
         let playing = self.wait_game.pause();
         self.games.pause();
+        if !show {
+            self.wait_game.follow();
+        }
         self.lower
             .set_visible_child_name(if show { GAMES } else { CHAT });
         self.chat_title.set_label(if show {

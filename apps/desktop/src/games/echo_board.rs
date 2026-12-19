@@ -15,7 +15,10 @@ use crate::widgets::mix;
 /// The drawing's own units: a square this wide, centred on its middle.
 const BOX: f32 = 240.0;
 const OUTER: f32 = 112.0;
+/// The hole the sectors leave for the middle, corner to corner like them.
 const CORE: f32 = 42.0;
+/// The middle itself: the gap around it is as wide as between sectors.
+const MIDDLE: f32 = CORE - 1.6;
 /// Between sectors.
 const GAP: f32 = 3.0;
 const FIELD: u32 = 0x14213d;
@@ -137,14 +140,14 @@ impl EchoBoard {
     }
 
     fn draw_core(&self, snapshot: &gtk::Snapshot, game: &Echo, light: Option<Light>) {
-        let core = octagon((0.0, 0.0), CORE, 22.5);
+        let core = octagon((0.0, 0.0), MIDDLE, 0.0);
         snapshot.append_fill(&core, gsk::FillRule::Winding, &alpha(FIELD, 1.0));
         let pulse = match light {
             Some(Light::Pulse(n)) => Some(n),
             _ => None,
         };
         if pulse.is_some() {
-            let ring = octagon((0.0, 0.0), CORE - 3.0, 22.5);
+            let ring = octagon((0.0, 0.0), MIDDLE - 3.0, 0.0);
             snapshot.append_stroke(&ring, &gsk::Stroke::new(5.0), &alpha(DECOY, 0.9));
         }
 
@@ -191,7 +194,7 @@ fn draw_sector(snapshot: &gtk::Snapshot, pad: Pad, light: Option<Light>, phase: 
     };
     let d = OUTER * std::f32::consts::FRAC_1_SQRT_2;
     // From the core's edge out, so the middle stays the core's.
-    let c = (CORE + GAP) * std::f32::consts::FRAC_1_SQRT_2;
+    let c = CORE * std::f32::consts::FRAC_1_SQRT_2;
     snapshot.save();
     snapshot.rotate(f32::from(pad) * 90.0);
     snapshot.translate(&graphene::Point::new(0.0, -GAP));
