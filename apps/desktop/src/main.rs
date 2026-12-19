@@ -25,6 +25,7 @@ mod settings;
 mod share;
 mod sounds;
 mod tips;
+mod voice_changer;
 mod voice_panel;
 mod widgets;
 mod window;

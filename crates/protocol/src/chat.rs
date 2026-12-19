@@ -114,6 +114,12 @@ pub enum ChatMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track: Option<Track>,
     },
+    /// From 1.7: whether the sender's voice goes through the voice changer,
+    /// so nobody takes it for theirs. Sent like [`ChatMessage::Playing`],
+    /// when the channels open only if it is on. Earlier versions ignore it.
+    VoiceEffect {
+        on: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -368,6 +374,13 @@ mod tests {
             ChatMessage::from_json(odd),
             Ok(ChatMessage::profile("oi", None, None, None, None))
         );
+    }
+
+    #[test]
+    fn voice_effect_round_trip() {
+        let on = ChatMessage::VoiceEffect { on: true };
+        assert_eq!(on.to_json(), r#"{"type":"voice-effect","on":true}"#);
+        assert_eq!(ChatMessage::from_json(&on.to_json()), Ok(on));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::faces::{self, Who};
 use crate::sounds::{self, Sound};
+use crate::voice_changer::{self, VoiceChanger, VoiceIcon};
 use crate::widgets::{label, live_badge, section};
 use crate::window::{row, set_margins};
 
@@ -45,6 +46,8 @@ struct Line {
     /// "Ouvindo X".
     music: gtk::Label,
     live: gtk::Label,
+    /// Speaking through the voice changer.
+    changed: VoiceIcon,
     muted: gtk::Image,
 }
 
@@ -81,7 +84,12 @@ impl Line {
         let content = row(10);
         content.append(&avatar);
         content.append(&texts);
+        let changed = VoiceIcon::new(None, 16, 14);
+        changed.set_tooltip_text(Some("Voz modificada"));
+        changed.add_css_class("harmony-voice-on");
+        changed.set_visible(false);
         content.append(&live);
+        content.append(&changed);
         content.append(&muted);
         Self {
             content,
@@ -91,6 +99,7 @@ impl Line {
             game,
             music,
             live,
+            changed,
             muted,
         }
     }
@@ -148,6 +157,7 @@ struct OwnView {
     line: Line,
     avatar: gtk::Box,
     status: gtk::Label,
+    voice: VoiceChanger,
     has_mic: bool,
 }
 
@@ -168,10 +178,13 @@ impl OwnView {
         } else {
             self.avatar.remove_css_class(SPEAKING);
         }
-        self.status.set_label(match (self.has_mic, on) {
-            (false, _) => "Sem microfone: só ouvindo",
-            (true, true) => "Microfone ligado",
-            (true, false) => "Microfone desligado",
+        let voice = self.voice.chosen();
+        self.line.changed.set_visible(voice.is_some());
+        self.status.set_label(&match (self.has_mic, on, voice) {
+            (false, _, _) => "Sem microfone: só ouvindo".into(),
+            (true, false, _) => "Mudo".into(),
+            (true, true, None) => "Microfone ligado".into(),
+            (true, true, Some(voice)) => format!("Voz: {}", voice_changer::name(voice)),
         });
     }
 }
@@ -222,9 +235,11 @@ impl VoicePanel {
             .valign(gtk::Align::Center)
             .css_classes(["flat"])
             .build();
-        let own_bar = row(10);
+        let own_bar = row(6);
         own_bar.append(&own_avatar);
         own_bar.append(&texts);
+        let voice = VoiceChanger::new(has_mic, controls.clone());
+        own_bar.append(&voice.button);
         own_bar.append(&mic);
         set_margins(&own_bar, 8, 12);
 
@@ -236,6 +251,7 @@ impl VoicePanel {
                 line: me,
                 avatar: own_avatar,
                 status: own_status,
+                voice,
                 has_mic,
             },
             mic,
@@ -252,9 +268,23 @@ impl VoicePanel {
                 own.show(button, false);
             }
         });
+        panel.own.voice.on_change({
+            let own = panel.own.clone();
+            let mic = panel.mic.downgrade();
+            move || {
+                if let Some(mic) = mic.upgrade() {
+                    own.show(&mic, false);
+                }
+            }
+        });
         panel.own.show(&panel.mic, false);
         panel.show_count();
         panel
+    }
+
+    /// Our own voice changer.
+    pub fn changer(&self) -> &VoiceChanger {
+        &self.own.voice
     }
 
     fn show_count(&self) {
@@ -397,24 +427,30 @@ impl VoicePanel {
     }
 
     pub fn update(&self, event: &VoiceEvent) {
-        match *event {
+        match event {
             VoiceEvent::Speaking {
                 who: Speaker::Me,
                 speaking,
-            } => self.own.show(&self.mic, speaking),
+            } => self.own.show(&self.mic, *speaking),
             VoiceEvent::Speaking {
                 who: Speaker::Peer(peer),
                 speaking,
             } => {
-                if let Some(person) = self.rows.borrow().get(&peer) {
-                    person.line.set_speaking(speaking);
+                if let Some(person) = self.rows.borrow().get(peer) {
+                    person.line.set_speaking(*speaking);
                 }
             }
             VoiceEvent::Muted { peer, muted } => {
-                if let Some(person) = self.rows.borrow().get(&peer) {
-                    person.line.muted.set_visible(muted);
+                if let Some(person) = self.rows.borrow().get(peer) {
+                    person.line.muted.set_visible(*muted);
                 }
             }
+            VoiceEvent::Changed { peer, on } => {
+                if let Some(person) = self.rows.borrow().get(peer) {
+                    person.line.changed.set_visible(*on);
+                }
+            }
+            VoiceEvent::Recorded(samples) => self.own.voice.recorded(samples.clone()),
         }
     }
 }

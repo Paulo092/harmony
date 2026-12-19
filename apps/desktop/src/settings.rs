@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::glib;
+use harmony_media::voice_fx::VoiceEffect;
 
 use crate::sounds::{self, Sound};
 use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba, section};
@@ -15,6 +16,7 @@ use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba, sectio
 const GROUP: &str = "sound";
 const LOOK: &str = "look";
 const PRIVACY: &str = "privacy";
+const VOICE: &str = "voice";
 /// Written this long after the last change: a slider changes many times a
 /// second while dragged.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -43,6 +45,9 @@ pub(crate) struct SoundSettings {
     pub(crate) link_previews: bool,
     /// The room sees the song we listen to ([`crate::listening`]).
     pub(crate) show_music: bool,
+    /// The last voice chosen in the voice changer, for its shortcut
+    /// ([`crate::voice_changer`]).
+    pub(crate) last_voice: Option<VoiceEffect>,
 }
 
 impl Default for SoundSettings {
@@ -57,6 +62,7 @@ impl Default for SoundSettings {
             show_game: true,
             link_previews: true,
             show_music: true,
+            last_voice: None,
         }
     }
 }
@@ -135,6 +141,10 @@ fn load() -> SoundSettings {
         sound.show_game = keys.boolean(PRIVACY, "show-game").unwrap_or(true);
         sound.link_previews = keys.boolean(PRIVACY, "link-previews").unwrap_or(true);
         sound.show_music = keys.boolean(PRIVACY, "show-music").unwrap_or(true);
+        sound.last_voice = keys
+            .string(VOICE, "last")
+            .ok()
+            .and_then(|id| VoiceEffect::from_id(&id));
         sound.accent = keys
             .string(LOOK, "accent")
             .ok()
@@ -184,6 +194,9 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_boolean(PRIVACY, "show-game", sound.show_game);
     keys.set_boolean(PRIVACY, "link-previews", sound.link_previews);
     keys.set_boolean(PRIVACY, "show-music", sound.show_music);
+    if let Some(voice) = sound.last_voice {
+        keys.set_string(VOICE, "last", voice.id());
+    }
     match sound.accent {
         Some(accent) => keys.set_string(LOOK, "accent", &format!("#{accent:06x}")),
         // Not there is fine.

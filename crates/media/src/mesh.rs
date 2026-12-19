@@ -30,6 +30,7 @@ use crate::ice::WebrtcIce;
 use crate::peer::Route;
 use crate::util::{discard, make_with, remove_bin};
 use crate::voice::{Microphone, Voice, is_voice, voice_mline};
+use crate::voice_fx::VoiceEffect;
 use crate::{MediaError, PeerEvents, peer};
 
 /// The connection with one participant.
@@ -100,6 +101,22 @@ impl Mesh {
 
     pub fn set_muted(&self, muted: bool) {
         self.voice.set_muted(muted);
+    }
+
+    /// Speaks with another voice (`None`: our own).
+    pub fn set_voice_effect(&self, effect: Option<VoiceEffect>) {
+        self.voice.fx().set(effect);
+    }
+
+    /// Records our own voice for a test (see [`crate::voice_fx`]); the room
+    /// hears nothing from us until [`Self::hold_voice`] lets it.
+    pub fn record_voice(&self, done: impl FnOnce(Arc<[i16]>) + Send + 'static) {
+        self.voice.fx().record(done);
+    }
+
+    /// After [`Self::record_voice`], or before playing the test again.
+    pub fn hold_voice(&self, held: bool) {
+        self.voice.fx().hold(held);
     }
 
     /// Someone's voice volume, 0.0–2.0.

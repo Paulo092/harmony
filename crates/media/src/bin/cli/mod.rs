@@ -8,7 +8,7 @@ use anyhow::Context;
 use clap::ValueEnum;
 use harmony_media::encoder::H264Encoder;
 use harmony_media::session::{
-    ChatEvent, RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState, chat_line,
+    ChatEvent, RoomEnd, RoomEvent, SessionControl, VoiceEvent, WatchEnd, WatchState, chat_line,
 };
 use harmony_media::voice::Microphone;
 use harmony_protocol::PeerId;
@@ -191,6 +191,11 @@ pub fn print_events(
                     };
                 }
                 RoomEvent::Listening { peer: None, .. } => {}
+                RoomEvent::Voice(VoiceEvent::Changed { peer, on }) => println!(
+                    "{} {} o modificador de voz.",
+                    name_of(&names, peer),
+                    if on { "ligou" } else { "desligou" }
+                ),
                 RoomEvent::Voice(event) => tracing::info!(?event, "voice"),
                 RoomEvent::Chat(event) => {
                     if let Some(line) = chat_line(&event, &names) {

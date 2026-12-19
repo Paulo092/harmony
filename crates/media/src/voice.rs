@@ -1,13 +1,18 @@
 //! Voice chat, shared by the host and viewer pipelines.
 //!
 //! ```text
-//! mic → audioconvert → audioresample → S16LE 48k mono → webrtcdsp → volume (mute)
-//!     → level (own speaking) → opusenc (voice) → tee → per peer: queue → rtpopuspay → webrtcbin
+//! mic → audioconvert → audioresample → S16LE 48k mono → webrtcdsp → (voice changer)
+//!     → volume (mute) → level (own speaking) → opusenc (voice) → tee
+//!     → per peer: queue → rtpopuspay → webrtcbin
 //!
 //! per peer: webrtcbin → rtpopusdepay → opusdec → level → volume ─┐
 //! silence (keeps the mixer running) ─────────────────────────────┴→ audiomixer
 //!     → webrtcechoprobe → pipewiresink (media.role=Communication, harmony.stream=voice)
 //! ```
+//!
+//! The voice changer ([`crate::voice_fx`]) is no element: it changes the
+//! samples on their way into the mute, after the echo cancellation, which
+//! needs the voice as it came in.
 //!
 //! Voice has its own m-line (payload [`VOICE_PT`]) in every connection, so it
 //! never mixes with the system audio track. Received voices play on their
@@ -27,6 +32,7 @@ use harmony_protocol::PeerId;
 
 use crate::MediaError;
 use crate::util::{capsfilter, make, make_with};
+use crate::voice_fx::VoiceFx;
 
 /// RTP payload type of the voice track; the system audio uses another, so
 /// the receiving side tells them apart.
@@ -83,6 +89,7 @@ pub(crate) struct Voice {
     mixer: gst::Element,
     playbacks: Mutex<HashMap<PeerId, Playback>>,
     volumes: Mutex<HashMap<PeerId, f64>>,
+    fx: VoiceFx,
 }
 
 impl Voice {
@@ -103,13 +110,15 @@ impl Voice {
         );
 
         let mixer = build_output(pipeline, &probe_name)?;
-        let mic_tee = build_microphone(pipeline, microphone, &probe_name)?;
+        let fx = VoiceFx::default();
+        let mic_tee = build_microphone(pipeline, microphone, &probe_name, &fx)?;
         Ok(Self {
             pipeline: pipeline.clone(),
             mic_tee,
             mixer,
             playbacks: Mutex::default(),
             volumes: Mutex::default(),
+            fx,
         })
     }
 
@@ -117,7 +126,13 @@ impl Voice {
         self.mic_tee.is_some()
     }
 
+    /// The voice changer on our microphone.
+    pub(crate) fn fx(&self) -> &VoiceFx {
+        &self.fx
+    }
+
     pub(crate) fn set_muted(&self, muted: bool) {
+        self.fx.set_muted(muted);
         if let Some(volume) = self.pipeline.by_name(MUTE_NAME) {
             volume.set_property("mute", muted);
         }
@@ -432,6 +447,7 @@ fn build_microphone(
     pipeline: &gst::Pipeline,
     microphone: &Microphone,
     probe_name: &str,
+    fx: &VoiceFx,
 ) -> Result<Option<gst::Element>, MediaError> {
     let src = match microphone {
         Microphone::None => return Ok(None),
@@ -497,6 +513,9 @@ fn build_microphone(
     }
     let mute = make("volume")?;
     mute.set_property("name", MUTE_NAME);
+    if let Some(pad) = mute.static_pad("sink") {
+        fx.attach(&pad);
+    }
     let level = make_with(
         "level",
         &[("interval", "100000000"), ("post-messages", "true")],

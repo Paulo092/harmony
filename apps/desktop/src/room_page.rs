@@ -638,6 +638,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         }
     });
     page.add_controller(keys);
+    page.add_controller(voice_key(&room));
     // Also when the desktop itself changes it (F11, a window menu).
     let handler = ui.window.connect_fullscreened_notify({
         let room = Rc::downgrade(&room);
@@ -760,6 +761,7 @@ impl Room {
                 self.me.set(Some(me));
                 self.host.set(Some(host));
                 self.share_button.set_sensitive(true);
+                self.voice.changer().set_in_room(true);
                 if let Some(invite) = invite {
                     self.invite_button.set_visible(true);
                     self.copy_invite.set_visible(true);
@@ -869,6 +871,7 @@ impl Room {
                 if !self.reconnecting.replace(true) {
                     sounds::play(Sound::ConnectionLost);
                 }
+                self.voice.changer().set_in_room(false);
                 self.show_banner("A conexão caiu. Reconectando…");
             }
             RoomEvent::Voice(event) => {
@@ -1597,11 +1600,33 @@ fn show_controls_on_motion(video: &gtk::Overlay, room: &Rc<Room>) {
     video.add_controller(motion);
 }
 
+/// Ctrl+E turns the voice changer on (with the last voice) and off.
+fn voice_key(room: &Rc<Room>) -> gtk::ShortcutController {
+    let toggle = gtk::CallbackAction::new({
+        let room = Rc::downgrade(room);
+        move |_, _| {
+            if let Some(room) = room.upgrade()
+                && let Some(news) = room.voice.changer().toggle()
+            {
+                room.ui.toast(&news);
+            }
+            glib::Propagation::Stop
+        }
+    });
+    let shortcuts = gtk::ShortcutController::new();
+    shortcuts.set_scope(gtk::ShortcutScope::Global);
+    shortcuts.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Control>e"),
+        Some(toggle),
+    ));
+    shortcuts
+}
+
 /// A panel drawn inside the window. Not a popover: on Wayland that is a
 /// surface of its own, and with a dropdown inside (microphone, sound) it
 /// could stop closing on outside clicks and float over other apps' windows.
 /// Presented again on each click; closing only hides it.
-fn panel_dialog(title: &str, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
+pub(crate) fn panel_dialog(title: &str, content: &impl IsA<gtk::Widget>) -> adw::Dialog {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(content));

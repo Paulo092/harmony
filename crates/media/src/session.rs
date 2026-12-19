@@ -40,6 +40,7 @@ use crate::profile::{self, Profile, Profiles};
 use crate::receiver::{DEFAULT_LATENCY_MS, Receiver, ReceiverConfig};
 use crate::sender::{Sender, SenderConfig, SenderLink};
 use crate::voice::{Microphone, Speaker, SpeakingTracker};
+use crate::voice_fx::VoiceEffect;
 use crate::{MediaError, PeerEvent, PeerLink};
 
 /// Signaling server used when nothing else says where it is.
@@ -104,6 +105,15 @@ pub struct Sharing {
 pub enum SessionControl {
     /// Own microphone.
     SetMuted(bool),
+    /// Speaks with another voice (`None`: our own). The room is told that
+    /// the voice is changed, not which one.
+    SetVoiceEffect(Option<VoiceEffect>),
+    /// Records our own voice for a few seconds, to hear here how the voices
+    /// sound: [`VoiceEvent::Recorded`] follows. From now on the room hears
+    /// nothing from us, until `HoldVoice(false)`.
+    RecordVoice,
+    /// While `true`, the room hears nothing from us (a test is playing).
+    HoldVoice(bool),
     /// Someone's voice volume, 0.0–2.0 (1.0 is unchanged).
     SetVolume {
         peer: PeerId,
@@ -582,6 +592,11 @@ pub enum VoiceEvent {
     Speaking { who: Speaker, speaking: bool },
     /// Someone else muted or unmuted their microphone.
     Muted { peer: PeerId, muted: bool },
+    /// Someone else started or stopped using the voice changer.
+    Changed { peer: PeerId, on: bool },
+    /// What [`SessionControl::RecordVoice`] recorded (48 kHz mono), for
+    /// [`crate::voice_fx::render`].
+    Recorded(Arc<[i16]>),
 }
 
 // ----------------------------------------------------------- reconnect ----
@@ -819,6 +834,7 @@ struct Room {
     first_join: bool,
     next_tag: u64,
     muted: bool,
+    voice_effect: Option<VoiceEffect>,
     speaking: SpeakingTracker,
     volumes: HashMap<PeerId, f64>,
     /// Everyone reported to the caller as in the room.
@@ -865,6 +881,7 @@ impl Room {
             first_join: false,
             next_tag: 0,
             muted: false,
+            voice_effect: None,
             speaking: SpeakingTracker::default(),
             volumes: HashMap::new(),
             known: HashSet::new(),
@@ -1005,6 +1022,7 @@ impl Room {
         )?;
         // Choices made before (or during an earlier stay) carry over.
         mesh.set_muted(self.muted);
+        mesh.set_voice_effect(self.voice_effect);
         for (peer, volume) in &self.volumes {
             mesh.set_volume(*peer, *volume);
         }
@@ -1178,6 +1196,10 @@ impl Room {
                 if let Some(ours) = &self.own_listening {
                     stay.mesh.send_chat_to(peer, ours);
                 }
+                if self.voice_effect.is_some() {
+                    let ours = ChatMessage::VoiceEffect { on: true };
+                    stay.mesh.send_chat_to(peer, &ours);
+                }
                 // Pictures we could not ask for before their files channel
                 // opened.
                 self.fetch_profile(stay, peer);
@@ -1204,6 +1226,13 @@ impl Room {
                     peer: Some(from),
                     track,
                 });
+                return;
+            }
+            ChatIncoming::Message {
+                from,
+                message: ChatMessage::VoiceEffect { on },
+            } => {
+                self.emit(RoomEvent::Voice(VoiceEvent::Changed { peer: from, on }));
                 return;
             }
             ChatIncoming::Progress { from, id, .. } if self.games.is_fetching(from, id) => {
@@ -1389,6 +1418,22 @@ impl Room {
                 stay.mesh.set_muted(muted);
                 stay.signaling.send(ClientMessage::Mute { muted });
             }
+            SessionControl::SetVoiceEffect(effect) => {
+                stay.mesh.set_voice_effect(effect);
+                if effect.is_some() != self.voice_effect.is_some() {
+                    stay.mesh.send_chat(&ChatMessage::VoiceEffect {
+                        on: effect.is_some(),
+                    });
+                }
+                self.voice_effect = effect;
+            }
+            SessionControl::RecordVoice => {
+                let events = self.events.clone();
+                stay.mesh.record_voice(move |samples| {
+                    let _ = events.send(RoomEvent::Voice(VoiceEvent::Recorded(samples)));
+                });
+            }
+            SessionControl::HoldVoice(held) => stay.mesh.hold_voice(held),
             SessionControl::SetVolume { peer, volume } => {
                 self.volumes.insert(peer, volume);
                 stay.mesh.set_volume(peer, volume);

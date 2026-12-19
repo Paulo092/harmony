@@ -12,6 +12,7 @@ pub mod mesh;
 pub mod mixer;
 pub mod music;
 mod peer;
+mod pitch;
 pub mod profile;
 pub mod rate;
 pub mod receiver;
@@ -21,6 +22,7 @@ pub mod sound;
 pub mod system_audio;
 mod util;
 pub mod voice;
+pub mod voice_fx;
 
 pub use gstreamer as gst;
 use harmony_protocol::{PeerId, Stream};

@@ -21,6 +21,7 @@ const TIPS: &[&str] = &[
     "Os cartões de quem você encontra ficam na sua Coleção, na tela inicial.",
     "No seu perfil você escolhe foto, fundo, cor e o padrão holográfico do seu cartão.",
     "O jogo desta tela continua depois: é só clicar no botão de jogos, no alto da sala.",
+    "O botão ao lado do microfone muda a sua voz: robô, fantasma, esquilo e outras.",
     "\"Recolher\" esconde as transmissões e deixa mais espaço para o chat.",
 ];
 

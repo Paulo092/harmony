@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v1.6.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Links no chat abrem no navegador e chegam com prévia, a sala vê o jogo da Steam que você está jogando e a música que está ouvindo, dá para jogar dois jogos rápidos enquanto espera, e o link do convite vira um cartão do Harmony no WhatsApp e no Discord. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
+> **Estado:** v1.7.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Links no chat abrem no navegador e chegam com prévia, a sala vê o jogo da Steam que você está jogando e a música que está ouvindo, dá para falar com outra voz (robô, fantasma, esquilo…) e jogar dois jogos rápidos enquanto espera, e o link do convite vira um cartão do Harmony no WhatsApp e no Discord. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -26,6 +26,7 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Qualquer pessoa na sala transmite; várias transmissões ao mesmo tempo. Assistir é opcional: cada um escolhe a quais assistir (uma em destaque, as outras em miniatura, cada uma com seu volume), e só então gasta rede e CPU.
 - Vídeo em H.264, por hardware quando disponível (VA-API, NVENC), senão x264. Áudio em Opus estéreo, 128 kbps.
 - Chat de voz entre todos: cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
+- Modificador de voz: robô, rádio, fantasma, esquilo, orc, demônio e alien. Grave 3 segundos para ouvir como fica antes de usar; Ctrl+E liga e desliga. A voz muda no seu computador, e a sala vê um ícone avisando.
 - Jogos rápidos para a espera (Eco de Brasas e Hyperflare), no chat vazio ou pelo botão de jogos.
 - Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado.
 - Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão, a voz e o chat continuam.

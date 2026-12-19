@@ -8,6 +8,7 @@ use harmony_media::sender::{AudioSource, SenderConfig, VideoSource};
 use harmony_media::session::{
     RoomEntry, RoomSession, SessionControl, Sharing, chat_from_stdin, run_room,
 };
+use harmony_media::voice_fx::VoiceEffect;
 use tracing_subscriber::EnvFilter;
 
 use cli::Mic;
@@ -37,6 +38,10 @@ struct Args {
     /// `wpctl status`) instead of the system default.
     #[arg(long, value_name = "NODE")]
     mic_source: Option<String>,
+    /// Speak with another voice: robot, radio, ghost, squirrel, orc, demon or
+    /// alien.
+    #[arg(long, value_parser = voice_effect)]
+    voice: Option<VoiceEffect>,
     /// Share something in the room too.
     #[arg(long, value_enum, default_value_t = Share::None)]
     share: Share,
@@ -50,6 +55,10 @@ struct Args {
     /// Download every file sent in the chat into this folder.
     #[arg(long, value_name = "DIR")]
     save_files: Option<std::path::PathBuf>,
+}
+
+fn voice_effect(id: &str) -> Result<VoiceEffect, String> {
+    VoiceEffect::from_id(id).ok_or_else(|| format!("there is no voice called {id}"))
 }
 
 #[tokio::main]
@@ -78,6 +87,11 @@ async fn main() -> anyhow::Result<()> {
                 config,
                 keep_alive: Box::new(()),
             })))
+            .map_err(|_| anyhow::anyhow!("session gone"))?;
+    }
+    if args.voice.is_some() {
+        controls
+            .send(SessionControl::SetVoiceEffect(args.voice))
             .map_err(|_| anyhow::anyhow!("session gone"))?;
     }
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
