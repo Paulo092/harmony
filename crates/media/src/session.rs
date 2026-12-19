@@ -1956,13 +1956,10 @@ mod tests {
                 1
             },
         );
-        let Some(ChatEvent::LinkPreview {
-            from: None,
-            preview,
-        }) = event
-        else {
+        let Some(ChatEvent::LinkPreview { from, preview }) = event else {
             panic!("no preview shown: {event:?}");
         };
+        assert_eq!(from, None);
         assert_eq!(preview.title, "Título");
         assert_eq!(preview.image.as_ref(), Some(&png));
         let [
