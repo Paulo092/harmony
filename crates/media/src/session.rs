@@ -25,7 +25,7 @@ use gstreamer as gst;
 use harmony_protocol::client::{self, ClientError, SignalingSender};
 use harmony_protocol::{
     ChatError, ChatMessage, ClientMessage, ErrorCode, MAX_FILE_BYTES, MAX_PREVIEW_IMAGE_BYTES,
-    PeerId, PeerInfo, ProfileImage, Role, RoomId, RoomIdError, ServerMessage, Track,
+    MessageId, PeerId, PeerInfo, ProfileImage, Role, RoomId, RoomIdError, ServerMessage, Track,
     check_file_size, image_info, invite_from_link, signaling_url_from_invite,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -119,13 +119,25 @@ pub enum SessionControl {
         peer: PeerId,
         volume: f64,
     },
-    /// Sends a chat message to everyone in the room.
-    SendChat(String),
+    /// Sends a chat message to everyone in the room, perhaps as an answer
+    /// to another.
+    SendChat {
+        text: String,
+        reply_to: Option<MessageId>,
+    },
     /// Offers a file to everyone in the room (up to
     /// [`harmony_protocol::MAX_FILE_BYTES`]); whoever wants it asks for it.
     SendFile {
         name: String,
         data: glib::Bytes,
+        reply_to: Option<MessageId>,
+    },
+    /// Reacts to a message with one of [`harmony_protocol::REACTIONS`], or
+    /// takes the reaction back (`on` false).
+    React {
+        to: MessageId,
+        emoji: String,
+        on: bool,
     },
     /// Downloads a file `from` announced ([`ChatEvent::FileOffered`]).
     RequestFile {
@@ -302,19 +314,31 @@ pub enum RoomEnd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
     /// Our own message, as sent (cleaned up); `delivered` counts who got it
-    /// (0: nobody connected yet).
+    /// (0: nobody connected yet). In every message, `mid` names it for
+    /// replies and reactions (`None`: it came from a version before 1.8)
+    /// and `reply_to` is the one it answers.
     Sent {
         text: String,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
         delivered: usize,
     },
     /// Our message was not sent (empty, too long…); `reason` is for the user
     /// (pt-BR).
-    Rejected {
-        reason: String,
-    },
+    Rejected { reason: String },
     Received {
         from: PeerId,
         text: String,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
+    },
+    /// Someone (`None`: ourselves) reacted to message `to`, or took the
+    /// reaction back.
+    Reaction {
+        from: Option<PeerId>,
+        to: MessageId,
+        emoji: String,
+        on: bool,
     },
     /// We offered a file: `id` is ours; `image` if it is a picture small
     /// enough to show, `video` if it is a video; `data` is the file itself,
@@ -326,6 +350,8 @@ pub enum ChatEvent {
         image: bool,
         video: bool,
         data: glib::Bytes,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
         delivered: usize,
     },
     /// Someone offered a file (not downloaded yet: see
@@ -338,6 +364,8 @@ pub enum ChatEvent {
         size: u64,
         image: bool,
         video: bool,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
     },
     /// Part of a file we asked for arrived.
     FileProgress {
@@ -352,10 +380,7 @@ pub enum ChatEvent {
     },
     /// The file we asked for will not come (the sender left, or no longer
     /// has it).
-    FileFailed {
-        from: PeerId,
-        id: u32,
-    },
+    FileFailed { from: PeerId, id: u32 },
     /// The preview of a link in a message `from` sent (`None`: ourselves),
     /// with its picture if it came.
     LinkPreview {
@@ -441,8 +466,9 @@ pub fn file_size(bytes: u64) -> String {
 }
 
 /// Command-line chat: every line typed on stdin is sent as a message;
-/// `/arquivo <path>` sends a file. Reads on a plain thread (stdin blocks);
-/// ends with stdin.
+/// `/arquivo <path>` sends a file, `/responder <id> <text>` answers a
+/// message and `/reagir <id> <emoji>` reacts to it (the id [`chat_line`]
+/// shows). Reads on a plain thread (stdin blocks); ends with stdin.
 pub fn chat_from_stdin(controls: UnboundedSender<SessionControl>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -456,13 +482,46 @@ pub fn chat_from_stdin(controls: UnboundedSender<SessionControl>) {
                     }
                 },
                 None if line.trim().is_empty() => continue,
-                None => SessionControl::SendChat(line),
+                None => match typed(line) {
+                    Some(control) => control,
+                    None => {
+                        eprintln!("(use: /responder <id> <texto> ou /reagir <id> <emoji>)");
+                        continue;
+                    }
+                },
             };
             if controls.send(control).is_err() {
                 break;
             }
         }
     });
+}
+
+/// What a typed line asks for; `None`: a command without what it needs.
+fn typed(line: String) -> Option<SessionControl> {
+    let pointed = |rest: &str| {
+        let (id, rest) = rest.trim().split_once(' ')?;
+        Some((id.parse::<MessageId>().ok()?, rest.trim().to_owned()))
+    };
+    if let Some(rest) = line.strip_prefix("/responder ") {
+        let (to, text) = pointed(rest)?;
+        return Some(SessionControl::SendChat {
+            text,
+            reply_to: Some(to),
+        });
+    }
+    if let Some(rest) = line.strip_prefix("/reagir ") {
+        let (to, emoji) = pointed(rest)?;
+        return Some(SessionControl::React {
+            to,
+            emoji,
+            on: true,
+        });
+    }
+    Some(SessionControl::SendChat {
+        text: line,
+        reply_to: None,
+    })
 }
 
 fn read_file(path: &str) -> std::io::Result<SessionControl> {
@@ -480,19 +539,48 @@ fn read_file(path: &str) -> std::io::Result<SessionControl> {
     Ok(SessionControl::SendFile {
         name,
         data: glib::Bytes::from_owned(std::fs::read(path)?),
+        reply_to: None,
     })
 }
 
 /// Command-line rendering of a chat event (pt-BR); `None` for progress.
 pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<String> {
     let name = |from: &PeerId| names.get(from).map_or("alguém", String::as_str).to_owned();
+    // After the message: its id, and the one it answers.
+    let ids = |mid: &Option<MessageId>, reply_to: &Option<MessageId>| {
+        let mid = mid.map(|id| format!("  #{id}")).unwrap_or_default();
+        let to = reply_to.map(|id| format!("  ↱ #{id}")).unwrap_or_default();
+        mid + &to
+    };
     Some(match event {
-        ChatEvent::Sent { text, delivered: 0 } => {
+        ChatEvent::Sent {
+            text, delivered: 0, ..
+        } => {
             format!("[você] {text}  (ninguém conectado recebeu)")
         }
-        ChatEvent::Sent { text, .. } => format!("[você] {text}"),
+        ChatEvent::Sent {
+            text,
+            mid,
+            reply_to,
+            ..
+        } => format!("[você] {text}{}", ids(mid, reply_to)),
+        ChatEvent::Reaction {
+            from,
+            to,
+            emoji,
+            on,
+        } => format!(
+            "({} {} {emoji} em #{to})",
+            from.as_ref().map_or_else(|| "você".into(), name),
+            if *on { "reagiu com" } else { "tirou" },
+        ),
         ChatEvent::Rejected { reason } => format!("(mensagem não enviada: {reason})"),
-        ChatEvent::Received { from, text } => format!("[{}] {text}", name(from)),
+        ChatEvent::Received {
+            from,
+            text,
+            mid,
+            reply_to,
+        } => format!("[{}] {text}{}", name(from), ids(mid, reply_to)),
         ChatEvent::FileSent { name, size, .. } => {
             format!("[você] arquivo: {name} ({})", file_size(*size))
         }
@@ -500,8 +588,15 @@ pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<S
             from,
             name: file,
             size,
+            mid,
+            reply_to,
             ..
-        } => format!("[{}] arquivo: {file} ({})", name(from), file_size(*size)),
+        } => format!(
+            "[{}] arquivo: {file} ({}){}",
+            name(from),
+            file_size(*size),
+            ids(mid, reply_to)
+        ),
         ChatEvent::FileProgress { .. } => return None,
         ChatEvent::FileReceived { from, id, data } => format!(
             "(arquivo #{id} de {} recebido: {})",
@@ -523,12 +618,25 @@ pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<S
 }
 
 /// Sends what the user typed; reports it as a [`ChatEvent`].
-fn send_chat(text: &str, send: impl FnOnce(&ChatMessage) -> usize) -> ChatEvent {
-    match ChatMessage::text(text) {
+fn send_chat(
+    text: &str,
+    reply_to: Option<MessageId>,
+    send: impl FnOnce(&ChatMessage) -> usize,
+) -> ChatEvent {
+    match ChatMessage::text(text, MessageId::random(), reply_to) {
         Ok(message) => {
             let delivered = send(&message);
             match message {
-                ChatMessage::Text { text } => ChatEvent::Sent { text, delivered },
+                ChatMessage::Text {
+                    text,
+                    mid,
+                    reply_to,
+                } => ChatEvent::Sent {
+                    text,
+                    mid,
+                    reply_to,
+                    delivered,
+                },
                 _ => unreachable!("ChatMessage::text makes a text"),
             }
         }
@@ -540,6 +648,7 @@ fn send_chat(text: &str, send: impl FnOnce(&ChatMessage) -> usize) -> ChatEvent 
 fn send_file(
     name: &str,
     data: glib::Bytes,
+    reply_to: Option<MessageId>,
     outbox: &Outbox,
     send: impl FnOnce(&ChatMessage) -> usize,
 ) -> ChatEvent {
@@ -550,7 +659,8 @@ fn send_file(
     let image = image_info(&data).is_some_and(|info| info.fits());
     let video = !image && is_video(&data);
     let id = outbox.add(data.clone());
-    match ChatMessage::file(id, name, size, image, video) {
+    let mid = MessageId::random();
+    match ChatMessage::file(id, name, size, image, video, mid, reply_to) {
         Ok(message) => {
             let delivered = send(&message);
             let name = match message {
@@ -564,6 +674,8 @@ fn send_file(
                 image,
                 video,
                 data,
+                mid,
+                reply_to,
                 delivered,
             }
         }
@@ -1325,8 +1437,27 @@ impl Room {
             }
             ChatIncoming::Message {
                 from,
-                message: ChatMessage::Text { text },
-            } => ChatEvent::Received { from, text },
+                message:
+                    ChatMessage::Text {
+                        text,
+                        mid,
+                        reply_to,
+                    },
+            } => ChatEvent::Received {
+                from,
+                text,
+                mid,
+                reply_to,
+            },
+            ChatIncoming::Message {
+                from,
+                message: ChatMessage::Reaction { to, emoji, on },
+            } => ChatEvent::Reaction {
+                from: Some(from),
+                to,
+                emoji,
+                on,
+            },
             ChatIncoming::Message {
                 from,
                 message:
@@ -1336,6 +1467,8 @@ impl Room {
                         size,
                         image,
                         video,
+                        mid,
+                        reply_to,
                     },
             } => ChatEvent::FileOffered {
                 from,
@@ -1344,6 +1477,8 @@ impl Room {
                 size,
                 image,
                 video,
+                mid,
+                reply_to,
             },
             // Requests and replies about files are answered by the chat.
             ChatIncoming::Message { .. } => return,
@@ -1438,13 +1573,33 @@ impl Room {
                 self.volumes.insert(peer, volume);
                 stay.mesh.set_volume(peer, volume);
             }
-            SessionControl::SendChat(text) => {
-                let event = send_chat(&text, |m| stay.mesh.send_chat(m));
+            SessionControl::SendChat { text, reply_to } => {
+                let event = send_chat(&text, reply_to, |m| stay.mesh.send_chat(m));
                 self.emit(RoomEvent::Chat(event));
             }
-            SessionControl::SendFile { name, data } => {
-                let event = send_file(&name, data, &self.outbox, |m| stay.mesh.send_chat(m));
+            SessionControl::SendFile {
+                name,
+                data,
+                reply_to,
+            } => {
+                let event = send_file(&name, data, reply_to, &self.outbox, |m| {
+                    stay.mesh.send_chat(m)
+                });
                 self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::React { to, emoji, on } => {
+                match ChatMessage::reaction(to, &emoji, on) {
+                    Ok(message) => {
+                        stay.mesh.send_chat(&message);
+                        self.emit(RoomEvent::Chat(ChatEvent::Reaction {
+                            from: None,
+                            to,
+                            emoji,
+                            on,
+                        }));
+                    }
+                    Err(err) => tracing::warn!("reaction not sent: {err}"),
+                }
             }
             SessionControl::SendLinkPreview(preview) => {
                 if let Some(event) =
@@ -1992,23 +2147,30 @@ mod tests {
     #[test]
     fn chat_sends_only_clean_text() {
         let mut sent = Vec::new();
-        let event = send_chat("  oi\u{7}  ", |m| {
+        let event = send_chat("  oi\u{7}  ", Some(MessageId(5)), |m| {
             sent.push(m.clone());
             2
         });
-        assert_eq!(
-            event,
-            ChatEvent::Sent {
-                text: "oi".into(),
-                delivered: 2
-            }
-        );
-        assert_eq!(sent.len(), 1);
+        let ChatEvent::Sent {
+            text,
+            mid: Some(mid),
+            reply_to: Some(MessageId(5)),
+            delivered: 2,
+        } = event
+        else {
+            panic!("not sent as a reply: {event:?}");
+        };
+        assert_eq!(text, "oi");
+        // The others point at it by the same id.
+        assert!(matches!(
+            &sent[..],
+            [ChatMessage::Text { mid: Some(m), reply_to: Some(MessageId(5)), .. }] if *m == mid
+        ));
 
-        let event = send_chat("   ", |_| unreachable!("nothing to send"));
+        let event = send_chat("   ", None, |_| unreachable!("nothing to send"));
         assert!(matches!(event, ChatEvent::Rejected { .. }));
         let long = "x".repeat(harmony_protocol::MAX_TEXT_CHARS + 1);
-        let event = send_chat(&long, |_| unreachable!("too long"));
+        let event = send_chat(&long, None, |_| unreachable!("too long"));
         assert!(matches!(event, ChatEvent::Rejected { reason } if reason.contains("2000")));
 
         let names = HashMap::from([(PeerId(7), "Ana".to_owned())]);
@@ -2016,24 +2178,50 @@ mod tests {
         assert_eq!(
             line(ChatEvent::Received {
                 from: PeerId(7),
-                text: "oi".into()
+                text: "oi".into(),
+                mid: None,
+                reply_to: None
             }),
             "[Ana] oi"
         );
         assert_eq!(
             line(ChatEvent::Received {
                 from: PeerId(8),
-                text: "oi".into()
+                text: "oi".into(),
+                mid: Some(MessageId(0xab)),
+                reply_to: None
             }),
-            "[alguém] oi"
+            "[alguém] oi  #00000000000000ab"
         );
         assert!(
             line(ChatEvent::Sent {
                 text: "oi".into(),
+                mid: None,
+                reply_to: None,
                 delivered: 0
             })
             .contains("ninguém")
         );
+    }
+
+    #[test]
+    fn typed_lines_answer_and_react() {
+        let typed = |line: &str| super::typed(line.to_owned());
+        assert!(matches!(
+            typed("oi"),
+            Some(SessionControl::SendChat { text, reply_to: None }) if text == "oi"
+        ));
+        assert!(matches!(
+            typed("/responder 00000000000000ab sim, vamos"),
+            Some(SessionControl::SendChat { text, reply_to: Some(MessageId(0xab)) })
+                if text == "sim, vamos"
+        ));
+        assert!(matches!(
+            typed("/reagir 00000000000000ab 🔥"),
+            Some(SessionControl::React { to: MessageId(0xab), emoji, on: true }) if emoji == "🔥"
+        ));
+        assert!(typed("/responder oi").is_none());
+        assert!(typed("/reagir xyz 🔥").is_none());
     }
 
     #[test]
@@ -2044,6 +2232,7 @@ mod tests {
         let event = send_file(
             "../fotos/praia.png",
             glib::Bytes::from_static(png),
+            None,
             &outbox,
             |m| {
                 sent.push(m.clone());
@@ -2055,6 +2244,7 @@ mod tests {
             name,
             size,
             image,
+            mid,
             delivered,
             ..
         } = event
@@ -2072,11 +2262,20 @@ mod tests {
                 name: "praia.png".into(),
                 size: 29,
                 image: true,
-                video: false
+                video: false,
+                mid,
+                reply_to: None
             }]
         );
+        assert!(mid.is_some());
 
-        let text = send_file("a.txt", glib::Bytes::from_static(b"oi"), &outbox, |_| 0);
+        let text = send_file(
+            "a.txt",
+            glib::Bytes::from_static(b"oi"),
+            None,
+            &outbox,
+            |_| 0,
+        );
         assert!(matches!(
             text,
             ChatEvent::FileSent {
@@ -2088,11 +2287,12 @@ mod tests {
         let mp4 = send_file(
             "jogada.mp4",
             glib::Bytes::from_static(b"\0\0\0\x20ftypisom\0\0\x02\0"),
+            None,
             &outbox,
             |_| 1,
         );
         assert!(matches!(mp4, ChatEvent::FileSent { video: true, .. }));
-        let empty = send_file("a", glib::Bytes::from_static(b""), &outbox, |_| {
+        let empty = send_file("a", glib::Bytes::from_static(b""), None, &outbox, |_| {
             unreachable!("empty")
         });
         assert!(matches!(empty, ChatEvent::Rejected { reason } if reason.contains("vazio")));

@@ -7,6 +7,8 @@
 
 mod appimage;
 mod card;
+mod chat_gallery;
+mod chat_message;
 mod chat_panel;
 mod clip_view;
 mod collection;

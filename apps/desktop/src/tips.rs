@@ -11,6 +11,8 @@ const TIPS: &[&str] = &[
     "Ctrl+V no chat envia na hora a imagem que você copiou.",
     "Arraste arquivos para o chat para enviar, até 25 MB cada.",
     "Vídeos enviados no chat tocam ali mesmo, sem sair da conversa.",
+    "Passe o mouse sobre uma mensagem para responder ou reagir a ela.",
+    "A galeria, no alto da sala, junta as imagens, vídeos, arquivos e links do chat.",
     "As mensagens vão direto de um computador para o outro e não ficam guardadas.",
     "Use fone de ouvido: assim ninguém ouve a própria voz de volta.",
     "Clique numa pessoa, no painel da sala, para ajustar o volume da voz dela.",

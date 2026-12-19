@@ -82,6 +82,8 @@ struct Room {
     lower: gtk::Stack,
     chat_title: gtk::Label,
     games: Rc<GamesPanel>,
+    /// Hidden with the chat.
+    gallery_button: gtk::Button,
     games_button: gtk::ToggleButton,
     /// In the empty chat, while there is nobody to talk to.
     wait_game: GameSpot,
@@ -362,7 +364,10 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
     let chat_title = label("Chat da sala", &["heading"]);
     chat_title.set_margin_start(6);
     header.pack_start(&chat_title);
-    header.pack_start(&subtitle);
+    // In a box: the games hide the subtitle, a very narrow window the box.
+    let subtitle_slot = gtk::Box::default();
+    subtitle_slot.append(&subtitle);
+    header.pack_start(&subtitle_slot);
     header.pack_end(&crate::settings::sound_button());
     header.pack_end(&ui.log_button());
     let games_button = gtk::ToggleButton::builder()
@@ -371,6 +376,12 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         .css_classes(["flat"])
         .build();
     header.pack_end(&games_button);
+    let gallery_button = icon_button("folder-pictures-symbolic", "Galeria da sala");
+    gallery_button.connect_clicked({
+        let chat = chat.clone();
+        move |_| chat.show_gallery()
+    });
+    header.pack_end(&gallery_button);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&main));
@@ -464,9 +475,18 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         720.0,
         adw::LengthUnit::Sp,
     ));
-    narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
-    narrow.add_setter(&show_sidebar, "visible", Some(&true.to_value()));
-    bin.add_breakpoint(narrow);
+    // Only one applies at a time, the last that fits, so it repeats the first.
+    let very_narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        440.0,
+        adw::LengthUnit::Sp,
+    ));
+    very_narrow.add_setter(&subtitle_slot, "visible", Some(&false.to_value()));
+    for breakpoint in [narrow, very_narrow] {
+        breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
+        breakpoint.add_setter(&show_sidebar, "visible", Some(&true.to_value()));
+        bin.add_breakpoint(breakpoint);
+    }
     let page = adw::NavigationPage::builder()
         .title("Sala")
         .child(&bin)
@@ -502,6 +522,7 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         chat_title,
         games,
         games_button: games_button.clone(),
+        gallery_button,
         wait_game,
         hint_title,
         hint_text,
@@ -901,7 +922,7 @@ impl Room {
             }
             RoomEvent::Chat(event) => {
                 let shown = match &event {
-                    ChatEvent::Received { from, text } => {
+                    ChatEvent::Received { from, text, .. } => {
                         let start: String = text.chars().take(80).collect();
                         Some(format!("{}: {start}", self.name(*from)))
                     }
@@ -1008,6 +1029,7 @@ impl Room {
             "Chat da sala"
         });
         self.subtitle.set_visible(!show);
+        self.gallery_button.set_visible(!show);
         self.games_button.set_tooltip_text(Some(if show {
             "Voltar ao chat"
         } else {

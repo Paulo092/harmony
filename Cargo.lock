@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-audio-patchbay"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "pipewire",
  "serde",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-capture"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "ashpd",
  "thiserror 2.0.21",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-desktop"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "gst-plugin-gtk4",
@@ -1451,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-media"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-protocol"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "futures-util",
  "getrandom 0.3.4",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "harmony-signaling"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "axum",

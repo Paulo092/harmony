@@ -212,6 +212,59 @@ button.harmony-collapse {
 .harmony-compose entry { background: none; box-shadow: none; outline: none; min-height: 36px; }
 .harmony-compose:focus-within { box-shadow: inset 0 0 0 1px @accent_bg_color; }
 .harmony-chat.harmony-drop { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+/* A message: its buttons show while the mouse or the keyboard is on it. */
+.harmony-message { border-radius: 6px; transition: background-color 300ms; }
+.harmony-message.harmony-flash { background-color: alpha(@accent_bg_color, 0.22); }
+.harmony-message-actions {
+  opacity: 0;
+  background-color: #2e3038;
+  border-radius: 6px;
+  padding: 1px;
+}
+.harmony-message:hover .harmony-message-actions,
+.harmony-message-actions:focus-within,
+.harmony-message-actions.open { opacity: 1; }
+.harmony-message-actions button {
+  min-width: 26px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 5px;
+}
+/* Four tabs fit a narrow window: no minimum width of their own. */
+.harmony-gallery stackswitcher > button { min-width: 0; padding-left: 8px; padding-right: 8px; }
+.harmony-react button { min-width: 34px; min-height: 34px; padding: 0; font-size: 1.25em; }
+button.harmony-reaction {
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background-color: #2a2c33;
+  font-size: 0.85em;
+  font-weight: 500;
+}
+button.harmony-reaction:hover { background-color: #343740; }
+button.harmony-reaction.ours {
+  border-color: @accent_bg_color;
+  background-color: alpha(@accent_bg_color, 0.18);
+}
+.harmony-quote {
+  min-height: 0;
+  padding: 1px 8px;
+  margin-top: 5px;
+  margin-bottom: 2px;
+  border-left: 2px solid #4a4d57;
+  border-radius: 0 4px 4px 0;
+  font-size: 0.85em;
+  font-weight: 400;
+}
+.harmony-reply-bar {
+  background-color: #24252b;
+  border-radius: 8px;
+  padding: 2px 4px 2px 12px;
+  margin-bottom: 4px;
+  font-size: 0.9em;
+}
+label.harmony-reply-name { font-weight: 600; }
 .harmony-file {
   background-color: #24252b;
   border-radius: 8px;

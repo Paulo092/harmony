@@ -4,7 +4,7 @@ Salas de até 5 pessoas para Linux, com voz, chat de texto e transmissão de tel
 
 Todos usam o mesmo app, e qualquer pessoa na sala pode transmitir a tela, inclusive várias ao mesmo tempo. A tela, o som, a voz e o chat vão por WebRTC direto de um computador para o outro; nenhum servidor toca na mídia.
 
-> **Estado:** v1.7.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Links no chat abrem no navegador e chegam com prévia, a sala vê o jogo da Steam que você está jogando e a música que está ouvindo, dá para falar com outra voz (robô, fantasma, esquilo…) e jogar dois jogos rápidos enquanto espera, e o link do convite vira um cartão do Harmony no WhatsApp e no Discord. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
+> **Estado:** v1.8.0. Dá para criar uma sala, entrar pelo link do convite, conversar por voz e por texto, mandar imagens, vídeos e arquivos no chat, responder e reagir às mensagens, e qualquer pessoa transmitir a tela e o áudio — várias ao mesmo tempo, cada um escolhendo a quais assistir. Cada um tem um perfil com foto, fundo (GIF animado vale), cor e uma descrição, e o vídeo se ajusta à internet de quem assiste. Quem você encontra nas salas vira um cartão colecionável holográfico na sua coleção. Links no chat abrem no navegador e chegam com prévia, a sala vê o jogo da Steam que você está jogando e a música que está ouvindo, dá para falar com outra voz (robô, fantasma, esquilo…) e jogar dois jogos rápidos enquanto espera, e o link do convite vira um cartão do Harmony no WhatsApp e no Discord. Instala-se pelo AppImage (sem instalar nada), pelo `.deb` ou pelo pacote do Arch.
 >
 > Até a v0.3.0 o projeto se chamava TelaP2P.
 
@@ -28,7 +28,8 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Chat de voz entre todos: cancelamento de eco, redução de ruído, mudo, volume por pessoa e indicador de quem está falando. Dá para entrar sem microfone, só ouvindo.
 - Modificador de voz: robô, rádio, fantasma, esquilo, orc, demônio e alien. Grave 3 segundos para ouvir como fica antes de usar; Ctrl+E liga e desliga. A voz muda no seu computador, e a sala vê um ícone avisando.
 - Jogos rápidos para a espera (Eco de Brasas e Hyperflare), no chat vazio ou pelo botão de jogos.
-- Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado.
+- Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado. Passe o mouse numa mensagem para responder ou reagir.
+- Galeria da sala: as imagens, vídeos, arquivos e links que passaram pelo chat desde que você entrou, num só lugar.
 - Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão, a voz e o chat continuam.
 - Reconexão automática: se a conexão de quem entrou pelo convite cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem abriu a sala continuar nela; a própria transmissão e as que a pessoa assistia voltam sozinhas.
 
@@ -198,7 +199,10 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v1.3.1: o app avisa quando o link do convite está pronto, quem entra espera o link ficar pronto (até 15 min), e dicas enquanto se espera
 - [x] v1.4: links clicáveis com prévia no chat, "Jogando X" (jogo da Steam, com capa e há quanto tempo), prévia do convite nos apps de mensagem, página de convite nova e ícone sem fundo
 - [x] v1.5: "Ouvindo agora" (a música tocando no computador, de qualquer player) e correção do clique na foto pelo AppImage
-- [ ] Personalização: som de entrada, ícone do app, emojis personalizados
+- [x] v1.6: jogos rápidos para a espera (Eco de Brasas e Hyperflare)
+- [x] v1.7: modificador de voz
+- [x] v1.8: responder e reagir às mensagens, e a galeria da sala
+- [ ] Personalização: som de entrada, ícone do app
 - [ ] Depois: sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)
 - [ ] v2: servidor de mídia opcional (SFU) para salas maiores; Windows

@@ -20,6 +20,7 @@ use crate::link::{
     MAX_PREVIEW_TITLE_CHARS, clean_line, is_link,
 };
 use crate::listening::Track;
+use crate::message_id::MessageId;
 use crate::profile::{ProfileImage, ProfilePart, checked_color, clean_bio};
 
 /// Label of the data channel carrying [`ChatMessage`]s.
@@ -37,6 +38,10 @@ pub const MAX_FILE_NAME_CHARS: usize = 120;
 /// enough for any WebRTC implementation's message size limit.
 pub const FILE_CHUNK_BYTES: usize = 16 * 1024;
 
+/// The reactions there are, in the order they are offered. A fixed list:
+/// what others send ends up on our screen.
+pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
 /// Characters that change the direction of the text around them: a name
 /// could use them to hide its real extension (`foto\u{202e}gnp.exe`).
 pub(crate) const BIDI_CONTROLS: [char; 11] = [
@@ -47,13 +52,20 @@ pub(crate) const BIDI_CONTROLS: [char; 11] = [
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ChatMessage {
+    /// `mid` names the message for replies and reactions, `reply_to` the one
+    /// it answers. Both from 1.8: without `mid` (earlier versions) nobody
+    /// can answer it; earlier versions show a reply as a plain text.
     Text {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
     },
     /// A file the sender offers. `id` is theirs; `image` and `video` say
     /// they found a picture or a video in it (only hints, to show it as one
     /// before it comes: whoever receives checks the bytes). `video` may be
-    /// missing (earlier versions): false.
+    /// missing (earlier versions): false. `mid` and `reply_to` as in a text.
     File {
         id: u32,
         name: String,
@@ -61,15 +73,15 @@ pub enum ChatMessage {
         image: bool,
         #[serde(default)]
         video: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
     },
     /// Asks the sender for file `id`.
-    FileRequest {
-        id: u32,
-    },
+    FileRequest { id: u32 },
     /// The sender no longer has file `id`.
-    FileGone {
-        id: u32,
-    },
+    FileGone { id: u32 },
     /// The sender's profile (see [`crate::profile`]), sent when the chat
     /// opens and whenever it changes. `color` is `0xRRGGBB`.
     Profile {
@@ -117,7 +129,13 @@ pub enum ChatMessage {
     /// From 1.7: whether the sender's voice goes through the voice changer,
     /// so nobody takes it for theirs. Sent like [`ChatMessage::Playing`],
     /// when the channels open only if it is on. Earlier versions ignore it.
-    VoiceEffect {
+    VoiceEffect { on: bool },
+    /// From 1.8: the sender reacts to message `to` with `emoji` (one of
+    /// [`REACTIONS`]), or takes the reaction back (`on` false). Earlier
+    /// versions ignore it.
+    Reaction {
+        to: MessageId,
+        emoji: String,
         on: bool,
     },
 }
@@ -138,14 +156,34 @@ pub enum ChatError {
     NotALink,
     #[error("a link preview with nothing to show")]
     EmptyPreview,
+    #[error("not one of the reactions")]
+    UnknownReaction,
 }
 
 impl ChatMessage {
     /// A text message typed by the user: surrounding blank space is removed;
     /// it must not end up empty or exceed [`MAX_TEXT_CHARS`].
-    pub fn text(text: &str) -> Result<Self, ChatError> {
+    pub fn text(
+        text: &str,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
+    ) -> Result<Self, ChatError> {
         Ok(Self::Text {
             text: clean_text(text)?,
+            mid,
+            reply_to,
+        })
+    }
+
+    /// A reaction to `to`, put or taken back.
+    pub fn reaction(to: MessageId, emoji: &str, on: bool) -> Result<Self, ChatError> {
+        if !REACTIONS.contains(&emoji) {
+            return Err(ChatError::UnknownReaction);
+        }
+        Ok(Self::Reaction {
+            to,
+            emoji: emoji.to_owned(),
+            on,
         })
     }
 
@@ -156,6 +194,8 @@ impl ChatMessage {
         size: u64,
         image: bool,
         video: bool,
+        mid: Option<MessageId>,
+        reply_to: Option<MessageId>,
     ) -> Result<Self, ChatError> {
         check_file_size(size)?;
         Ok(Self::File {
@@ -165,6 +205,8 @@ impl ChatMessage {
             image,
             // Never both.
             video: video && !image,
+            mid,
+            reply_to,
         })
     }
 
@@ -232,14 +274,21 @@ impl ChatMessage {
         let msg: Self =
             serde_json::from_str(json).map_err(|e| ChatError::Invalid(e.to_string()))?;
         match msg {
-            Self::Text { text } => Self::text(&text),
+            Self::Text {
+                text,
+                mid,
+                reply_to,
+            } => Self::text(&text, mid, reply_to),
+            Self::Reaction { to, emoji, on } => Self::reaction(to, &emoji, on),
             Self::File {
                 id,
                 name,
                 size,
                 image,
                 video,
-            } => Self::file(id, &name, size, image, video),
+                mid,
+                reply_to,
+            } => Self::file(id, &name, size, image, video, mid, reply_to),
             Self::Profile {
                 bio,
                 color,
@@ -446,18 +495,44 @@ mod tests {
 
     #[test]
     fn text_round_trip() {
-        let msg = ChatMessage::text("  oi, tudo bem?\n ").unwrap();
+        let msg = ChatMessage::text("  oi, tudo bem?\n ", None, None).unwrap();
         let json = msg.to_json();
         assert_eq!(json, r#"{"type":"text","text":"oi, tudo bem?"}"#);
         assert_eq!(ChatMessage::from_json(&json).unwrap(), msg);
     }
 
     #[test]
+    fn replies_and_reactions_round_trip() {
+        let (mid, other) = (MessageId(u64::MAX), MessageId(7));
+        let reply = ChatMessage::text("sim", Some(mid), Some(other)).unwrap();
+        let json = reply.to_json();
+        assert_eq!(
+            json,
+            r#"{"type":"text","text":"sim","mid":18446744073709551615,"reply_to":7}"#
+        );
+        assert_eq!(ChatMessage::from_json(&json), Ok(reply));
+        let picture =
+            ChatMessage::file(1, "a.png", 9, true, false, Some(mid), Some(other)).unwrap();
+        assert_eq!(ChatMessage::from_json(&picture.to_json()), Ok(picture));
+
+        for emoji in REACTIONS {
+            let sent = ChatMessage::reaction(other, emoji, true).unwrap();
+            assert_eq!(ChatMessage::from_json(&sent.to_json()), Ok(sent));
+        }
+        // Nothing but the list ends up on anyone's screen.
+        let odd = r#"{"type":"reaction","to":7,"emoji":"compre já","on":true}"#;
+        assert_eq!(ChatMessage::from_json(odd), Err(ChatError::UnknownReaction));
+    }
+
+    #[test]
     fn rejects_empty_long_and_foreign_messages() {
-        assert_eq!(ChatMessage::text(" \n "), Err(ChatError::Empty));
+        assert_eq!(ChatMessage::text(" \n ", None, None), Err(ChatError::Empty));
         let long = "a".repeat(MAX_TEXT_CHARS + 1);
-        assert_eq!(ChatMessage::text(&long), Err(ChatError::TooLong));
-        assert!(ChatMessage::text(&"é".repeat(MAX_TEXT_CHARS)).is_ok());
+        assert_eq!(
+            ChatMessage::text(&long, None, None),
+            Err(ChatError::TooLong)
+        );
+        assert!(ChatMessage::text(&"é".repeat(MAX_TEXT_CHARS), None, None).is_ok());
         assert!(matches!(
             ChatMessage::from_json(r#"{"type":"sticker","name":"x"}"#),
             Err(ChatError::Invalid(_))
@@ -468,24 +543,26 @@ mod tests {
 
     #[test]
     fn strips_control_characters() {
-        let msg = ChatMessage::text("a\u{1b}[31mb\tc\nd").unwrap();
+        let msg = ChatMessage::text("a\u{1b}[31mb\tc\nd", None, None).unwrap();
         assert_eq!(
             msg,
             ChatMessage::Text {
-                text: "a[31mb\tc\nd".into()
+                text: "a[31mb\tc\nd".into(),
+                mid: None,
+                reply_to: None
             }
         );
     }
 
     #[test]
     fn file_messages_round_trip() {
-        let msg = ChatMessage::file(7, "foto.png", 1234, true, false).unwrap();
+        let msg = ChatMessage::file(7, "foto.png", 1234, true, false, None, None).unwrap();
         assert_eq!(
             msg.to_json(),
             r#"{"type":"file","id":7,"name":"foto.png","size":1234,"image":true,"video":false}"#
         );
         assert_eq!(ChatMessage::from_json(&msg.to_json()).unwrap(), msg);
-        let clip = ChatMessage::file(8, "jogada.mp4", 99, false, true).unwrap();
+        let clip = ChatMessage::file(8, "jogada.mp4", 99, false, true, None, None).unwrap();
         assert_eq!(ChatMessage::from_json(&clip.to_json()).unwrap(), clip);
         // From a version without `video`.
         let older = r#"{"type":"file","id":8,"name":"jogada.mp4","size":99,"image":false}"#;
@@ -520,7 +597,9 @@ mod tests {
                 name: "bashrc".into(),
                 size: 3,
                 image: false,
-                video: false
+                video: false,
+                mid: None,
+                reply_to: None
             }
         );
     }
@@ -528,12 +607,17 @@ mod tests {
     #[test]
     fn text_loses_direction_controls() {
         assert_eq!(
-            ChatMessage::text("veja foto\u{202e}gnp.exe\u{2069} aqui"),
+            ChatMessage::text("veja foto\u{202e}gnp.exe\u{2069} aqui", None, None),
             Ok(ChatMessage::Text {
-                text: "veja fotognp.exe aqui".into()
+                text: "veja fotognp.exe aqui".into(),
+                mid: None,
+                reply_to: None
             })
         );
-        assert_eq!(ChatMessage::text(" \u{202e} "), Err(ChatError::Empty));
+        assert_eq!(
+            ChatMessage::text(" \u{202e} ", None, None),
+            Err(ChatError::Empty)
+        );
     }
 
     #[test]

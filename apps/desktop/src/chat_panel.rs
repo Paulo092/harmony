@@ -1,7 +1,9 @@
 //! The room's chat: messages (plain text, never markup, except the
 //! `http(s)://` links we find in it and make clickable), link previews,
-//! pictures and files, and an entry. Nothing is kept after the session; who joins later does not
-//! see earlier messages.
+//! pictures and files, and an entry. Nothing is kept after the session; who
+//! joins later does not see earlier messages. Each message can be answered
+//! and reacted to ([`crate::chat_message`]), unless it came from a version
+//! before 1.8; [`crate::chat_gallery`] gathers what was sent.
 //!
 //! Files come in through the attach button, by dropping them on the chat or
 //! by pasting a picture. Pictures others send download on their own (up to
@@ -21,9 +23,13 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use harmony_media::clip::is_video;
 use harmony_media::session::{ChatEvent, LinkPreview, SessionControl, file_size};
-use harmony_protocol::{MAX_FILE_BYTES, MAX_TEXT_CHARS, PeerId, find_links, image_info, is_link};
+use harmony_protocol::{
+    MAX_FILE_BYTES, MAX_TEXT_CHARS, MessageId, PeerId, find_links, image_info, is_link,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::chat_gallery::{Action, Gallery, Item, Kind};
+use crate::chat_message::{self, Actions, Posted, snippet};
 use crate::clip_view::{self, Player};
 use crate::faces::{self, Who};
 use crate::widgets::{icon_button, label, paragraph, person_color, text_button};
@@ -61,6 +67,40 @@ struct Group {
     texts: gtk::Box,
 }
 
+/// Who sent something and when ("21:05"); `order` counts up.
+#[derive(Debug, Clone)]
+struct Sent {
+    order: usize,
+    name: String,
+    time: String,
+}
+
+impl Sent {
+    fn detail(&self, rest: &str) -> String {
+        let Self { name, time, .. } = self;
+        if rest.is_empty() {
+            format!("{name} · {time}")
+        } else {
+            format!("{name} · {time} · {rest}")
+        }
+    }
+}
+
+/// A link someone sent, for the gallery.
+struct SentLink {
+    url: String,
+    title: Option<String>,
+    sent: Sent,
+    slot: gtk::Box,
+}
+
+/// How a message is named and which one it answers.
+#[derive(Debug, Clone, Copy)]
+struct Refs {
+    mid: Option<MessageId>,
+    reply_to: Option<MessageId>,
+}
+
 /// A file: who sent it (`None`: ourselves) and the sender's id for it.
 type FileKey = (Option<PeerId>, u32);
 
@@ -80,6 +120,11 @@ enum FileState {
 /// came, the picture in its place).
 struct FileView {
     name: String,
+    kind: Kind,
+    /// Who sent it and when, for the gallery.
+    sent: Sent,
+    /// The picture, decoded.
+    texture: Option<gdk::Texture>,
     size: u64,
     state: FileState,
     data: Option<glib::Bytes>,
@@ -154,7 +199,21 @@ struct Inner {
     /// The view follows new content (it is at the bottom, or we just
     /// wrote): see [`stick_to_bottom`].
     stick: Rc<Cell<bool>>,
+    scroll: gtk::Adjustment,
     entry: gtk::Entry,
+    /// Over the entry while answering a message.
+    reply_bar: gtk::Box,
+    reply_name: gtk::Label,
+    reply_text: gtk::Label,
+    replying: Cell<Option<MessageId>>,
+    /// The messages that replies and reactions can point at.
+    messages: RefCell<HashMap<MessageId, Rc<Posted>>>,
+    links: RefCell<Vec<SentLink>>,
+    /// Things sent so far, to order the gallery.
+    count: Cell<usize>,
+    /// Open now.
+    gallery: RefCell<Option<Rc<Gallery>>>,
+    gallery_stale: Cell<bool>,
     names: RefCell<HashMap<PeerId, String>>,
     group: RefCell<Option<Group>>,
     files: RefCell<HashMap<FileKey, FileView>>,
@@ -209,11 +268,26 @@ impl ChatPanel {
         compose.set_margin_end(16);
         compose.set_margin_bottom(16);
 
+        let reply_name = label("", &["harmony-reply-name"]);
+        reply_name.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        let reply_text = label("", &["harmony-muted"]);
+        reply_text.set_hexpand(true);
+        let cancel_reply = icon_button("window-close-symbolic", "Não responder (Esc)");
+        let reply_bar = row(8);
+        reply_bar.add_css_class("harmony-reply-bar");
+        reply_bar.set_visible(false);
+        reply_bar.set_margin_start(16);
+        reply_bar.set_margin_end(16);
+        reply_bar.append(&reply_name);
+        reply_bar.append(&reply_text);
+        reply_bar.append(&cancel_reply);
+
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["harmony-chat"])
             .build();
         root.append(&scroller);
+        root.append(&reply_bar);
         root.append(&compose);
 
         let inner = Rc::new(Inner {
@@ -222,7 +296,17 @@ impl ChatPanel {
             root: root.clone(),
             list,
             stick,
+            scroll: scroller.vadjustment(),
             entry: entry.clone(),
+            reply_bar,
+            reply_name,
+            reply_text,
+            replying: Cell::new(None),
+            messages: RefCell::default(),
+            links: RefCell::default(),
+            count: Cell::new(0),
+            gallery: RefCell::default(),
+            gallery_stale: Cell::new(false),
             names: RefCell::default(),
             group: RefCell::default(),
             files: RefCell::default(),
@@ -247,6 +331,14 @@ impl ChatPanel {
             let weak = weak.clone();
             glib::spawn_future_local(async move { pick_files(weak).await });
         });
+        let weak = Rc::downgrade(&inner);
+        cancel_reply.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.take_reply();
+                inner.entry.grab_focus();
+            }
+        });
+        entry.add_controller(escape_reply(Rc::downgrade(&inner)));
         entry.add_controller(paste_pictures(Rc::downgrade(&inner)));
         root.add_controller(drop_files(Rc::downgrade(&inner)));
 
@@ -259,6 +351,11 @@ impl ChatPanel {
 
     pub fn focus_entry(&self) {
         self.inner.entry.grab_focus();
+    }
+
+    /// Opens "Galeria da sala".
+    pub fn show_gallery(&self) {
+        self.inner.show_gallery();
     }
 
     /// Someone arrived; says so in the chat the first time.
@@ -288,6 +385,10 @@ impl ChatPanel {
                 view.show();
             }
         }
+        for message in self.inner.messages.borrow().values() {
+            message.left(peer);
+        }
+        self.inner.refresh_gallery();
         if let Some(name) = name {
             self.inner.notice(&format!("{name} saiu da sala"));
         }
@@ -296,24 +397,63 @@ impl ChatPanel {
     pub fn update(&self, event: &ChatEvent) {
         let inner = &self.inner;
         match event {
-            ChatEvent::Sent { text, delivered } => {
+            ChatEvent::Sent {
+                text,
+                mid,
+                reply_to,
+                delivered,
+            } => {
                 let note = (*delivered == 0).then_some(NOBODY);
-                inner.message(None, text, note);
+                let refs = Refs {
+                    mid: *mid,
+                    reply_to: *reply_to,
+                };
+                inner.message(None, text, refs, note);
                 inner.fetch_preview(text);
             }
             ChatEvent::LinkPreview { from, preview } => inner.add_link_preview(*from, preview),
             ChatEvent::Rejected { reason } => inner.notice(reason),
-            ChatEvent::Received { from, text } => inner.message(Some(*from), text, None),
+            ChatEvent::Received {
+                from,
+                text,
+                mid,
+                reply_to,
+            } => {
+                let refs = Refs {
+                    mid: *mid,
+                    reply_to: *reply_to,
+                };
+                inner.message(Some(*from), text, refs, None);
+            }
+            ChatEvent::Reaction {
+                from,
+                to,
+                emoji,
+                on,
+            } => {
+                let message = inner.messages.borrow().get(to).cloned();
+                if let Some(message) = message {
+                    message.reacted(*from, &inner.author_name(*from), emoji, *on);
+                }
+            }
             ChatEvent::FileSent {
                 id,
                 name,
                 size,
+                image,
+                video,
                 data,
+                mid,
+                reply_to,
                 delivered,
-                ..
             } => {
                 let key = (None, *id);
-                inner.add_file(key, name, *size, (*delivered == 0).then_some(NOBODY));
+                let refs = Refs {
+                    mid: *mid,
+                    reply_to: *reply_to,
+                };
+                let note = (*delivered == 0).then_some(NOBODY);
+                inner.add_file(key, name, *size, kind(*image, *video), refs, note);
                 inner.arrived(key, data.clone());
             }
             ChatEvent::FileOffered {
@@ -323,9 +463,15 @@ impl ChatPanel {
                 size,
                 image,
                 video,
+                mid,
+                reply_to,
             } => {
                 let key = (Some(*from), *id);
-                inner.add_file(key, name, *size, None);
+                let refs = Refs {
+                    mid: *mid,
+                    reply_to: *reply_to,
+                };
+                inner.add_file(key, name, *size, kind(*image, *video), refs, None);
                 if *video {
                     inner.add_poster(key);
                 }
@@ -352,6 +498,7 @@ impl ChatPanel {
                     view.state = FileState::Failed;
                     view.show();
                 }
+                inner.refresh_gallery();
             }
         }
     }
@@ -359,13 +506,23 @@ impl ChatPanel {
 
 const NOBODY: &str = "Ninguém conectado recebeu";
 
+/// What a file is, by its sender's hints.
+fn kind(image: bool, video: bool) -> Kind {
+    match (image, video) {
+        (true, _) => Kind::Picture,
+        (_, true) => Kind::Video,
+        _ => Kind::File,
+    }
+}
+
 impl Inner {
     fn submit(&self) {
         let text = self.entry.text();
         if !text.trim().is_empty() {
-            let _ = self
-                .controls
-                .send(SessionControl::SendChat(text.to_string()));
+            let _ = self.controls.send(SessionControl::SendChat {
+                text: text.to_string(),
+                reply_to: self.take_reply(),
+            });
             self.entry.set_text("");
         }
     }
@@ -374,13 +531,262 @@ impl Inner {
         self.root.root().and_downcast::<gtk::Window>()
     }
 
-    fn message(&self, author: Option<PeerId>, text: &str, note: Option<&str>) {
+    // -------------------------------------------- replies, reactions ----
+
+    /// What we write next answers `mid`.
+    fn reply(&self, mid: MessageId) {
+        let Some(message) = self.messages.borrow().get(&mid).cloned() else {
+            return;
+        };
+        self.replying.set(Some(mid));
+        self.reply_name
+            .set_label(&format!("Respondendo a {}", message.name));
+        self.reply_text.set_label(&message.snippet);
+        self.reply_bar.set_visible(true);
+        self.entry.grab_focus();
+    }
+
+    /// The message being answered, if any; from now on none is.
+    fn take_reply(&self) -> Option<MessageId> {
+        self.reply_bar.set_visible(false);
+        self.replying.take()
+    }
+
+    /// Scrolls to a message (by any widget in it) and lights it up.
+    fn show_message(&self, widget: &gtk::Widget) {
+        let root = widget
+            .ancestor(gtk::ListBoxRow::static_type())
+            .unwrap_or_else(|| widget.clone());
+        let message = self
+            .messages
+            .borrow()
+            .values()
+            .find(|m| widget.is_ancestor(&m.root) || widget == m.root.upcast_ref::<gtk::Widget>())
+            .cloned();
+        // In its group, the message itself; without an id, the group.
+        let target = message
+            .as_ref()
+            .map_or(root, |m| m.root.clone().upcast::<gtk::Widget>());
+        if let Some(at) = target.compute_point(&self.list, &gtk::graphene::Point::zero()) {
+            let page = self.scroll.page_size();
+            self.scroll.set_value(f64::from(at.y()) - page / 3.0);
+        }
+        if let Some(message) = message {
+            message.flash();
+        }
+    }
+
+    fn author_name(&self, author: Option<PeerId>) -> String {
+        match author {
+            None => self.own_name.to_string(),
+            Some(peer) => self.name(peer),
+        }
+    }
+
+    /// `child` as a message of `author`, with its quote, reactions and
+    /// buttons.
+    fn post(
+        self: &Rc<Self>,
+        author: Option<PeerId>,
+        child: &impl IsA<gtk::Widget>,
+        snippet: String,
+        refs: Refs,
+        note: Option<&str>,
+    ) {
+        let quote = refs.reply_to.map(|to| {
+            let original = self.messages.borrow().get(&to).cloned();
+            let Some(original) = original else {
+                return chat_message::lost_quote();
+            };
+            let weak = Rc::downgrade(self);
+            let target = original.root.downgrade();
+            chat_message::quote(&original, move || {
+                if let (Some(inner), Some(target)) = (weak.upgrade(), target.upgrade()) {
+                    inner.show_message(target.upcast_ref());
+                }
+            })
+        });
+        // Nobody takes the id of a message that is already here.
+        let mid = refs
+            .mid
+            .filter(|mid| !self.messages.borrow().contains_key(mid));
+        let actions = mid.map(|mid| {
+            let weak = Rc::downgrade(self);
+            let reply = move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.reply(mid);
+                }
+            };
+            let controls = self.controls.clone();
+            let react = move |emoji: &str, on| {
+                let _ = controls.send(SessionControl::React {
+                    to: mid,
+                    emoji: emoji.to_owned(),
+                    on,
+                });
+            };
+            Actions {
+                reply: Box::new(reply),
+                react: Rc::new(react),
+            }
+        });
+        let name = self.author_name(author);
+        let posted = Posted::new(author, name, snippet, quote, child, actions);
+        self.add_to_group(author, &posted.root, note);
+        if let Some(mid) = mid {
+            self.messages.borrow_mut().insert(mid, posted);
+        }
+    }
+
+    /// Now, by `author`.
+    fn sent(&self, author: Option<PeerId>) -> Sent {
+        let order = self.count.get() + 1;
+        self.count.set(order);
+        Sent {
+            order,
+            name: self.author_name(author),
+            time: now(),
+        }
+    }
+
+    // -------------------------------------------------------- gallery ----
+
+    fn show_gallery(self: &Rc<Self>) {
+        let gallery = Gallery::new();
+        gallery.fill(self.gallery_items());
+        let weak = Rc::downgrade(self);
+        gallery.dialog.connect_closed(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.gallery.take();
+            }
+        });
+        gallery.dialog.present(Some(&self.root));
+        *self.gallery.borrow_mut() = Some(gallery);
+    }
+
+    /// Something in the gallery changed: an open one shows it soon.
+    fn refresh_gallery(self: &Rc<Self>) {
+        if self.gallery.borrow().is_none() || self.gallery_stale.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            inner.gallery_stale.set(false);
+            let gallery = inner.gallery.borrow().clone();
+            if let Some(gallery) = gallery {
+                gallery.fill(inner.gallery_items());
+            }
+        });
+    }
+
+    /// Everything sent, newest first.
+    fn gallery_items(self: &Rc<Self>) -> Vec<Item> {
+        let go = |slot: &gtk::Box| -> Box<dyn Fn()> {
+            let (weak, slot) = (Rc::downgrade(self), slot.downgrade());
+            Box::new(move || {
+                let (Some(inner), Some(slot)) = (weak.upgrade(), slot.upgrade()) else {
+                    return;
+                };
+                let gallery = inner.gallery.borrow().clone();
+                if let Some(gallery) = gallery {
+                    gallery.dialog.close();
+                }
+                inner.show_message(slot.upcast_ref());
+            })
+        };
+        let mut items: Vec<(usize, Item)> = Vec::new();
+        for (key, view) in self.files.borrow().iter() {
+            let item = Item {
+                kind: view.kind,
+                title: view.name.clone(),
+                detail: view.sent.detail(&match view.kind {
+                    // Little room under a picture.
+                    Kind::Picture => String::new(),
+                    _ => view.status.text().to_string(),
+                }),
+                picture: view.texture.clone(),
+                action: self.gallery_action(*key, view),
+                go: go(&view.slot),
+            };
+            items.push((view.sent.order, item));
+        }
+        for link in self.links.borrow().iter() {
+            let url = link.url.clone();
+            let weak = Rc::downgrade(self);
+            let open = move || {
+                let window = weak.upgrade().and_then(|inner| inner.window());
+                open_link(&url, window.as_ref());
+            };
+            let item = Item {
+                kind: Kind::Link,
+                title: link.title.clone().unwrap_or_else(|| link.url.clone()),
+                // The address always shows: a title can say anything.
+                detail: link
+                    .sent
+                    .detail(link.title.as_ref().map_or("", |_| link.url.as_str())),
+                picture: None,
+                action: Some(("Abrir", Box::new(open))),
+                go: go(&link.slot),
+            };
+            items.push((link.sent.order, item));
+        }
+        items.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn gallery_action(self: &Rc<Self>, key: FileKey, view: &FileView) -> Option<Action> {
+        let call = |act: fn(&Rc<Self>, FileKey)| -> Box<dyn Fn()> {
+            let weak = Rc::downgrade(self);
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    act(&inner, key);
+                }
+            })
+        };
+        match view.state {
+            FileState::Offered | FileState::Failed => {
+                Some(("Baixar", call(|inner, key| inner.request(key))))
+            }
+            FileState::Ready if view.texture.is_some() => Some((
+                "Ver",
+                call(|inner, key| {
+                    let texture = inner
+                        .files
+                        .borrow()
+                        .get(&key)
+                        .and_then(|v| v.texture.clone());
+                    if let Some(texture) = texture {
+                        inner.view_picture(key, &texture);
+                    }
+                }),
+            )),
+            FileState::Ready if view.player.is_some() => {
+                Some(("Assistir", call(|inner, key| inner.view_video(key))))
+            }
+            // Our own files need no saving.
+            FileState::Ready if key.0.is_some() => {
+                Some(("Salvar", call(|inner, key| inner.save(key))))
+            }
+            _ => None,
+        }
+    }
+
+    // ------------------------------------------------------- messages ----
+
+    fn message(
+        self: &Rc<Self>,
+        author: Option<PeerId>,
+        text: &str,
+        refs: Refs,
+        note: Option<&str>,
+    ) {
         let body = paragraph(text, &[]);
         body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         body.set_selectable(true);
         let links = find_links(text);
         if links.is_empty() {
-            self.add_to_group(author, &body, note);
+            self.post(author, &body, snippet(text), refs, note);
             return;
         }
         body.set_markup(&linked_markup(text, &links));
@@ -391,11 +797,21 @@ impl Inner {
             .spacing(4)
             .build();
         slot.append(&body);
-        self.add_to_group(author, &slot, note);
+        self.post(author, &slot, snippet(text), refs, note);
+        let urls: Vec<String> = links.into_iter().map(|r| text[r].to_owned()).collect();
+        for url in &urls {
+            self.links.borrow_mut().push(SentLink {
+                url: url.clone(),
+                title: None,
+                sent: self.sent(author),
+                slot: slot.clone(),
+            });
+        }
+        self.refresh_gallery();
         let mut slots = self.link_slots.borrow_mut();
         slots.push_back(LinkSlot {
             author,
-            urls: links.into_iter().map(|r| text[r].to_owned()).collect(),
+            urls,
             slot,
             filled: false,
         });
@@ -424,7 +840,7 @@ impl Inner {
 
     /// Puts a preview under the latest message of `author` with its link
     /// (one preview per message).
-    fn add_link_preview(&self, author: Option<PeerId>, preview: &LinkPreview) {
+    fn add_link_preview(self: &Rc<Self>, author: Option<PeerId>, preview: &LinkPreview) {
         let mut slots = self.link_slots.borrow_mut();
         let Some(slot) = slots
             .iter_mut()
@@ -435,6 +851,14 @@ impl Inner {
         };
         slot.filled = true;
         slot.slot.append(&link_card(preview));
+        if !preview.title.is_empty() {
+            for link in self.links.borrow_mut().iter_mut() {
+                if link.slot == slot.slot && link.url == preview.url {
+                    link.title = Some(preview.title.clone());
+                }
+            }
+            self.refresh_gallery();
+        }
         self.follow(author.is_none());
     }
 
@@ -461,15 +885,8 @@ impl Inner {
 
     /// A new block with avatar, name and time; returns where the texts go.
     fn start_group(&self, author: Option<PeerId>) -> gtk::Box {
-        let name = match author {
-            None => self.own_name.to_string(),
-            Some(peer) => self.name(peer),
-        };
-        let time = glib::DateTime::now_local()
-            .ok()
-            .and_then(|now| now.format("%H:%M").ok())
-            .map(|t| t.to_string())
-            .unwrap_or_default();
+        let name = self.author_name(author);
+        let time = now();
         let name_label = label(&name, &["harmony-author"]);
         if let Some(peer) = author {
             name_label.add_css_class(&person_color(peer));
@@ -545,7 +962,15 @@ impl Inner {
     // ---------------------------------------------------------- files ----
 
     /// A card for a file: name, size, progress and its button.
-    fn add_file(self: &Rc<Self>, key: FileKey, name: &str, size: u64, note: Option<&str>) {
+    fn add_file(
+        self: &Rc<Self>,
+        key: FileKey,
+        name: &str,
+        size: u64,
+        kind: Kind,
+        refs: Refs,
+        note: Option<&str>,
+    ) {
         let icon = gtk::Image::from_icon_name("emblem-documents-symbolic");
         icon.set_pixel_size(28);
         icon.set_valign(gtk::Align::Center);
@@ -580,10 +1005,18 @@ impl Inner {
             .width_request(FILE_CARD_WIDTH)
             .build();
         slot.append(&card);
-        self.add_to_group(key.0, &slot, note);
+        let what = match kind {
+            Kind::Picture => "Imagem",
+            Kind::Video => "Vídeo",
+            _ => "Arquivo",
+        };
+        self.post(key.0, &slot, format!("{what}: {name}"), refs, note);
 
         let view = FileView {
             name: name.to_owned(),
+            kind,
+            sent: self.sent(key.0),
+            texture: None,
             size,
             state: if key.0.is_none() {
                 FileState::Downloading
@@ -602,6 +1035,7 @@ impl Inner {
         };
         view.show();
         self.files.borrow_mut().insert(key, view);
+        self.refresh_gallery();
     }
 
     /// Shows a video that is not here yet as one: [`Poster`] in place of the
@@ -694,7 +1128,7 @@ impl Inner {
         }
     }
 
-    fn request(&self, key: FileKey) {
+    fn request(self: &Rc<Self>, key: FileKey) {
         let (Some(from), id) = key else { return };
         let mut files = self.files.borrow_mut();
         let Some(view) = files.get_mut(&key) else {
@@ -708,6 +1142,7 @@ impl Inner {
             id,
             size: view.size,
         });
+        self.refresh_gallery();
     }
 
     /// The file is here: a picture takes the card's place, anything else
@@ -721,12 +1156,16 @@ impl Inner {
             };
             view.data = Some(data.clone());
             view.state = FileState::Ready;
+            // The bytes tell, not the sender's hints. A picture that cannot
+            // be decoded stays a file too.
+            view.kind = kind(picture, is_video(&data));
             view.show();
             // Our own files need no saving.
             if key.0.is_none() {
                 view.button.set_visible(false);
             }
         }
+        self.refresh_gallery();
         if !picture {
             if is_video(&data) {
                 self.show_video(key, data);
@@ -743,15 +1182,24 @@ impl Inner {
             let Some(inner) = weak.upgrade() else { return };
             match decoded {
                 Ok(Ok(texture)) => inner.show_picture(key, &texture),
-                Ok(Err(err)) => tracing::info!("not shown as a picture: {err}"),
+                Ok(Err(err)) => {
+                    tracing::info!("not shown as a picture: {err}");
+                    if let Some(view) = inner.files.borrow_mut().get_mut(&key) {
+                        view.kind = Kind::File;
+                    }
+                    inner.refresh_gallery();
+                }
                 Err(_) => tracing::warn!("picture decoding panicked"),
             }
         });
     }
 
     fn show_picture(self: &Rc<Self>, key: FileKey, texture: &gdk::Texture) {
-        let files = self.files.borrow();
-        let Some(view) = files.get(&key) else { return };
+        let mut files = self.files.borrow_mut();
+        let Some(view) = files.get_mut(&key) else {
+            return;
+        };
+        view.texture = Some(texture.clone());
         let frame = preview(texture.upcast_ref(), &view.name);
         let button = gtk::Button::builder()
             .child(&frame)
@@ -774,6 +1222,7 @@ impl Inner {
         view.slot.set_width_request(-1);
         view.slot.append(&button);
         drop(files);
+        self.refresh_gallery();
     }
 
     /// A video takes the card's place (the card comes back if it cannot be
@@ -812,6 +1261,8 @@ impl Inner {
             player.play();
         }
         view.player = Some(player);
+        drop(files);
+        self.refresh_gallery();
     }
 
     /// The card again in place of the poster.
@@ -827,7 +1278,7 @@ impl Inner {
         }
     }
 
-    fn video_failed(&self, key: FileKey, reason: &str) {
+    fn video_failed(self: &Rc<Self>, key: FileKey, reason: &str) {
         let mut files = self.files.borrow_mut();
         let Some(view) = files.get_mut(&key) else {
             return;
@@ -847,6 +1298,7 @@ impl Inner {
         drop(files);
         drop(player);
         self.notice(&format!("{name}: {reason}"));
+        self.refresh_gallery();
     }
 
     fn view_video(self: &Rc<Self>, key: FileKey) {
@@ -1023,16 +1475,30 @@ fn linked_markup(text: &str, links: &[Range<usize>]) -> String {
 /// Clicking a link in `label` opens it in the browser (only `http(s)`).
 fn opens_links(label: &gtk::Label) {
     label.connect_activate_link(|label, uri| {
-        if is_link(uri) {
-            let window = label.root().and_downcast::<gtk::Window>();
-            gtk::UriLauncher::new(uri).launch(window.as_ref(), gio::Cancellable::NONE, |result| {
-                if let Err(err) = result {
-                    tracing::warn!("cannot open a link: {err}");
-                }
-            });
-        }
+        open_link(uri, label.root().and_downcast::<gtk::Window>().as_ref());
         glib::Propagation::Stop
     });
+}
+
+/// Opens an `http(s)` link in the browser; anything else is ignored.
+fn open_link(uri: &str, window: Option<&gtk::Window>) {
+    if !is_link(uri) {
+        return;
+    }
+    gtk::UriLauncher::new(uri).launch(window, gio::Cancellable::NONE, |result| {
+        if let Err(err) = result {
+            tracing::warn!("cannot open a link: {err}");
+        }
+    });
+}
+
+/// "21:05".
+fn now() -> String {
+    glib::DateTime::now_local()
+        .ok()
+        .and_then(|now| now.format("%H:%M").ok())
+        .map(|t| t.to_string())
+        .unwrap_or_default()
 }
 
 /// A link's preview: site, title (a link too), description and picture.
@@ -1166,7 +1632,11 @@ async fn send_files(weak: Weak<Inner>, files: Vec<gio::File>) {
         let Some(inner) = weak.upgrade() else { return };
         match loaded {
             Ok((data, _)) => {
-                let _ = inner.controls.send(SessionControl::SendFile { name, data });
+                let _ = inner.controls.send(SessionControl::SendFile {
+                    name,
+                    data,
+                    reply_to: inner.take_reply(),
+                });
             }
             Err(err) => {
                 tracing::warn!("cannot read {name}: {err}");
@@ -1174,6 +1644,19 @@ async fn send_files(weak: Weak<Inner>, files: Vec<gio::File>) {
             }
         }
     }
+}
+
+/// Esc in the entry gives up on answering a message.
+fn escape_reply(weak: Weak<Inner>) -> gtk::EventControllerKey {
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |_, key, _, _| match weak.upgrade() {
+        Some(inner) if key == gdk::Key::Escape && inner.take_reply().is_some() => {
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    keys
 }
 
 /// Ctrl+V in the entry with a picture (and no text) on the clipboard sends
@@ -1203,6 +1686,7 @@ fn paste_pictures(weak: Weak<Inner>) -> gtk::EventControllerKey {
                     let _ = inner.controls.send(SessionControl::SendFile {
                         name: PASTED_NAME.into(),
                         data: texture.save_to_png_bytes(),
+                        reply_to: inner.take_reply(),
                     });
                 }
                 Ok(None) => {}

@@ -16,6 +16,7 @@ mod game;
 mod image;
 mod link;
 mod listening;
+mod message_id;
 mod messages;
 mod profile;
 mod room_id;
@@ -23,7 +24,8 @@ mod room_id;
 pub use card::{CARD_ID_LEN, Card, Holo, MAX_CARD_NUMBER, valid_card_id};
 pub use chat::{
     CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
-    MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, check_file_size, clean_file_name,
+    MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, REACTIONS, check_file_size,
+    clean_file_name,
 };
 pub use game::{
     Game, MAX_GAME_COVER_BYTES, MAX_GAME_NAME_CHARS, MAX_GAME_PLAYED_SECS, check_game_cover,
@@ -34,6 +36,7 @@ pub use link::{
     MAX_PREVIEW_TITLE_CHARS, find_links, is_link,
 };
 pub use listening::{MAX_TRACK_ARTIST_CHARS, MAX_TRACK_TITLE_CHARS, Track};
+pub use message_id::MessageId;
 pub use messages::{
     ClientMessage, ErrorCode, IceServer, MAX_GUESTS, MAX_NAME_CHARS, PeerId, PeerInfo, Role,
     ServerMessage, Stream, display_name, valid_name,

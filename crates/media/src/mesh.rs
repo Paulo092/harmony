@@ -171,7 +171,10 @@ impl Mesh {
                     return Ok(());
                 };
                 peer::set_remote_and_wait(&member.webrtc, WebRTCSDPType::Offer, sdp)?;
-                if let Some(mline) = voice_mline(sdp) {
+                // They may offer again: our voice is already on its line.
+                if member.tee_pad.is_none()
+                    && let Some(mline) = voice_mline(sdp)
+                {
                     match self.voice.answer_track(&member.bin, &member.webrtc, mline) {
                         Ok(tee_pad) => member.tee_pad = tee_pad,
                         Err(err) => tracing::warn!(peer = %from, "cannot send voice: {err}"),
