@@ -36,6 +36,9 @@ use crate::widgets::{icon_button, label, paragraph, person_color, text_button};
 use crate::window::{row, set_margins};
 
 const AVATAR: i32 = 40;
+/// Room around a message's text, lit while the mouse is on it (the side
+/// padding of `.harmony-message`).
+const MESSAGE_PADDING: i32 = 8;
 /// Messages from the same person within this time share one header.
 const GROUP_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// Largest size of a picture in the conversation.
@@ -878,7 +881,9 @@ impl Inner {
         let texts = texts.unwrap_or_else(|| self.start_group(author));
         texts.append(child);
         if let Some(note) = note {
-            texts.append(&label(note, &["harmony-warn", "harmony-small"]));
+            let note = label(note, &["harmony-warn", "harmony-small"]);
+            note.set_margin_start(MESSAGE_PADDING);
+            texts.append(&note);
         }
         self.follow(author.is_none());
     }
@@ -892,6 +897,7 @@ impl Inner {
             name_label.add_css_class(&person_color(peer));
         }
         let header = row(8);
+        header.set_margin_start(MESSAGE_PADDING);
         header.append(&name_label);
         let time = label(&time, &["harmony-muted", "harmony-small"]);
         time.set_valign(gtk::Align::Baseline);
@@ -899,7 +905,6 @@ impl Inner {
 
         let texts = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(3)
             .hexpand(true)
             .build();
         texts.append(&header);
@@ -908,7 +913,7 @@ impl Inner {
         faces::opens_card(&picture, Who::from(author));
         faces::opens_card(&name_label, Who::from(author));
         faces::tint_name(Who::from(author), &name_label);
-        let block = row(14);
+        let block = row(14 - MESSAGE_PADDING);
         block.append(&picture);
         block.append(&texts);
         set_margins(&block, 7, 0);

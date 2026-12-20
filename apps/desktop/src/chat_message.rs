@@ -14,6 +14,8 @@ use crate::faces::{self, Who};
 use crate::widgets::{icon_button, label, person_color};
 use crate::window::row;
 
+/// The author's picture in a quote.
+const QUOTE_AVATAR: i32 = 16;
 /// How much of a message its quotes keep.
 const SNIPPET_CHARS: usize = 120;
 /// How long a message stays lit after a quote leads to it.
@@ -177,12 +179,15 @@ fn choose_reaction(button: &gtk::Button, bar: &gtk::Box, react: React) {
         choices.append(&choice);
     }
     popover.set_parent(button);
-    // The buttons stay while the choice is open.
-    bar.add_css_class("open");
-    let weak = bar.downgrade();
+    // The message stays lit, with its buttons, while the choice is open.
+    let message = bar.parent();
+    if let Some(message) = &message {
+        message.add_css_class("open");
+    }
+    let weak = message.map(|message| message.downgrade());
     popover.connect_closed(move |popover| {
-        if let Some(bar) = weak.upgrade() {
-            bar.remove_css_class("open");
+        if let Some(message) = weak.as_ref().and_then(|weak| weak.upgrade()) {
+            message.remove_css_class("open");
         }
         let popover = popover.clone();
         glib::idle_add_local_once(move || popover.unparent());
@@ -199,6 +204,10 @@ pub(crate) fn quote(original: &Posted, show: impl Fn() + 'static) -> gtk::Widget
     }
     faces::tint_name(Who::from(original.author), &author);
     let line = row(6);
+    line.append(&arrow());
+    let picture = faces::avatar(Who::from(original.author), &original.name, QUOTE_AVATAR);
+    picture.add_css_class("harmony-quote-avatar");
+    line.append(&picture);
     line.append(&author);
     line.append(&label(&original.snippet, &["harmony-muted"]));
     let button = gtk::Button::builder()
@@ -213,12 +222,52 @@ pub(crate) fn quote(original: &Posted, show: impl Fn() + 'static) -> gtk::Widget
 
 /// In the quote's place when we do not have the message it answers.
 pub(crate) fn lost_quote() -> gtk::Widget {
-    let lost = label(
+    let line = row(6);
+    line.add_css_class("harmony-quote");
+    line.append(&arrow());
+    line.append(&label(
         "Resposta a uma mensagem que você não recebeu",
-        &["harmony-muted", "harmony-quote"],
-    );
-    lost.set_halign(gtk::Align::Start);
-    lost.upcast()
+        &["harmony-muted"],
+    ));
+    line.upcast()
+}
+
+/// The arrow that starts a quote, up from the answer and to the right, thin
+/// at the tail and thicker towards the head (like "➦"). Drawn: that character changes with the font, and icon themes
+/// only have thin arrows.
+fn arrow() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder()
+        .content_width(17)
+        .content_height(14)
+        .valign(gtk::Align::Center)
+        .css_classes(["harmony-quote-arrow"])
+        .build();
+    area.set_draw_func(|area, cr, width, height| {
+        let color = area.color();
+        cr.set_source_rgba(
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+            f64::from(color.alpha()),
+        );
+        // The line around it rounds the corners.
+        let line = 1.2;
+        cr.set_line_join(gtk::cairo::LineJoin::Round);
+        cr.set_line_width(line);
+        let x = |part: f64| line / 2.0 + part * (f64::from(width) - line);
+        let y = |part: f64| line / 2.0 + part * (f64::from(height) - line);
+        // The head, then under the bend to the pointed tail and back over it.
+        cr.move_to(x(0.62), y(0.0));
+        cr.line_to(x(1.0), y(0.44));
+        cr.line_to(x(0.62), y(0.88));
+        cr.line_to(x(0.62), y(0.63));
+        cr.curve_to(x(0.36), y(0.62), x(0.16), y(0.74), x(0.0), y(1.0));
+        cr.curve_to(x(0.07), y(0.56), x(0.28), y(0.28), x(0.62), y(0.23));
+        cr.close_path();
+        let _ = cr.fill_preserve();
+        let _ = cr.stroke();
+    });
+    area
 }
 
 /// The start of a text on one line, for quotes.
