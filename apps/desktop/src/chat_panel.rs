@@ -53,6 +53,8 @@ const FILE_CARD_WIDTH: i32 = 280;
 const LINK_CARD_WIDTH: i32 = 420;
 /// Messages with links that a preview may still come for.
 const LINK_SLOTS: usize = 50;
+/// Back at the chat, frames before it scrolls to the new messages.
+const LOOK_FRAMES: u32 = 4;
 /// Without a key for this long, we are no longer writing.
 const TYPING_PAUSE: Duration = Duration::from_secs(5);
 
@@ -232,6 +234,16 @@ struct Inner {
     /// When we last told the room we are writing (`None`: we are not).
     typing_told: Cell<Option<Instant>>,
     typing_pause: RefCell<Option<glib::SourceId>>,
+    /// "Novas mensagens", before the first one that came while nobody was
+    /// looking at the chat.
+    unread: RefCell<Option<Unread>>,
+    active_handler: RefCell<Option<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>>,
+}
+
+struct Unread {
+    line: gtk::ListBoxRow,
+    /// The chat was looked at since: the next ones get a line of their own.
+    seen: bool,
 }
 
 #[derive(Clone)]
@@ -335,7 +347,10 @@ impl ChatPanel {
             typers: RefCell::default(),
             typing_told: Cell::new(None),
             typing_pause: RefCell::default(),
+            unread: RefCell::default(),
+            active_handler: RefCell::default(),
         });
+        watch_reading(&inner);
 
         // Closures hold the panel weakly: its widgets hold the closures.
         let weak = Rc::downgrade(&inner);
@@ -712,6 +727,12 @@ impl Inner {
         refs: Refs,
         note: Option<&str>,
     ) {
+        match author {
+            // Whoever answers has read it.
+            None => self.remove_unread_line(),
+            Some(_) if !self.reading() => self.unread_line(),
+            Some(_) => {}
+        }
         let quote = refs.reply_to.map(|to| {
             let original = self.messages.borrow().get(&to).cloned();
             let Some(original) = original else {
@@ -1060,7 +1081,80 @@ impl Inner {
         self.follow(false);
     }
 
-    fn append(&self, child: &impl IsA<gtk::Widget>) {
+    // --------------------------------------------------------- unread ----
+
+    /// The chat shows (no game or transmission in its place) in the window
+    /// in use.
+    fn reading(&self) -> bool {
+        self.root.is_mapped() && self.window().is_some_and(|w| w.is_active())
+    }
+
+    /// Something is about to come that nobody is there to see: the line goes
+    /// before the first one.
+    fn unread_line(&self) {
+        if self.unread.borrow().as_ref().is_some_and(|u| !u.seen) {
+            return;
+        }
+        self.remove_unread_line();
+        let line = row(10);
+        line.add_css_class("harmony-unread");
+        for side in 0..2 {
+            let rule = gtk::Separator::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .hexpand(true)
+                .valign(gtk::Align::Center)
+                .build();
+            line.append(&rule);
+            if side == 0 {
+                line.append(&label("Novas mensagens", &[]));
+            }
+        }
+        // The next message starts a block of its own, under the line.
+        self.group.borrow_mut().take();
+        let line = self.append(&line);
+        *self.unread.borrow_mut() = Some(Unread { line, seen: false });
+    }
+
+    fn remove_unread_line(&self) {
+        if let Some(unread) = self.unread.take() {
+            self.list.remove(&unread.line);
+        }
+    }
+
+    /// Back to the chat: shows where the new messages start, if they are
+    /// more than fit.
+    fn looked(self: &Rc<Self>) {
+        let line = match self.unread.borrow_mut().as_mut() {
+            Some(unread) if !unread.seen => {
+                unread.seen = true;
+                unread.line.downgrade()
+            }
+            _ => return,
+        };
+        // Only whoever was at the bottom: reading older ones, stay there.
+        if !self.stick.get() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let frames = Cell::new(0u32);
+        self.root.add_tick_callback(move |_, _| {
+            // What came meanwhile takes its size, and the view goes down to
+            // it, in the first ones.
+            frames.set(frames.get() + 1);
+            if frames.get() < LOOK_FRAMES {
+                return glib::ControlFlow::Continue;
+            }
+            if let (Some(inner), Some(line)) = (weak.upgrade(), line.upgrade())
+                && let Some(at) = line.compute_point(&inner.list, &gtk::graphene::Point::zero())
+                && f64::from(at.y()) < inner.scroll.value()
+            {
+                inner.scroll.set_value(f64::from(at.y()));
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    fn append(&self, child: &impl IsA<gtk::Widget>) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::builder()
             .activatable(false)
             .focusable(false)
@@ -1069,6 +1163,7 @@ impl Inner {
         // The hint sits in the middle; messages pile up from the bottom.
         self.list.set_valign(gtk::Align::End);
         self.list.append(&row);
+        row
     }
 
     /// Follows the conversation once the new content has its size.
@@ -1667,6 +1762,37 @@ fn link_card(preview: &LinkPreview) -> adw::Clamp {
         .tightening_threshold(LINK_CARD_WIDTH)
         .halign(gtk::Align::Start)
         .build()
+}
+
+/// Tells the panel when the chat is looked at again: it shows, and its
+/// window is the one in use.
+fn watch_reading(inner: &Rc<Inner>) {
+    let looked = |weak: Weak<Inner>| {
+        move || {
+            if let Some(inner) = weak.upgrade().filter(|inner| inner.reading()) {
+                inner.looked();
+            }
+        }
+    };
+    let shown = looked(Rc::downgrade(inner));
+    inner.root.connect_map(move |_| shown());
+    let weak = Rc::downgrade(inner);
+    inner.root.connect_realize(move |_| {
+        let Some(inner) = weak.upgrade() else { return };
+        let Some(window) = inner.window() else { return };
+        let active = looked(weak.clone());
+        let handler = window.connect_is_active_notify(move |_| active());
+        *inner.active_handler.borrow_mut() = Some((window.downgrade(), handler));
+    });
+    let weak = Rc::downgrade(inner);
+    inner.root.connect_unrealize(move |_| {
+        let handler = weak.upgrade().and_then(|i| i.active_handler.take());
+        if let Some((window, handler)) = handler
+            && let Some(window) = window.upgrade()
+        {
+            window.disconnect(handler);
+        }
+    });
 }
 
 /// Keeps the view at the bottom while `stick` holds, as content grows (a

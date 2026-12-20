@@ -30,7 +30,7 @@ O som do próprio Harmony nunca entra na transmissão. Assim, a voz da conversa 
 - Jogos rápidos para a espera (Eco de Brasas e Hyperflare), no chat vazio ou pelo botão de jogos.
 - Chat de texto na sala, direto entre os computadores (canal de dados do WebRTC): não passa por servidor e não fica guardado. Passe o mouse numa mensagem para responder ou reagir.
 - Notificações do sistema quando a janela não está em uso: mensagens, respostas e reações a você, quem entrou e quem começou a transmitir. Clicar leva de volta à sala. No menu da engrenagem dá para receber só respostas, nada, ou esconder o texto.
-- "Digitando…": quem está escrevendo aparece acima do campo de mensagem.
+- "Digitando…": quem está escrevendo aparece acima do campo de mensagem. Uma linha "Novas mensagens" marca onde você parou de ler.
 - Galeria da sala: as imagens, vídeos, arquivos e links que passaram pelo chat desde que você entrou, num só lugar.
 - Sem dependência do servidor depois de conectar: se a sinalização cair, a transmissão, a voz e o chat continuam.
 - Reconexão automática: se a conexão de quem entrou pelo convite cair (troca de rede, Wi-Fi, roteador reiniciado), o app entra de novo na sala sozinho por até 2 minutos, enquanto quem abriu a sala continuar nela; a própria transmissão e as que a pessoa assistia voltam sozinhas.
@@ -204,7 +204,7 @@ As decisões técnicas e o motivo de cada uma estão em [`docs/contexto.md`](doc
 - [x] v1.6: jogos rápidos para a espera (Eco de Brasas e Hyperflare)
 - [x] v1.7: modificador de voz
 - [x] v1.8: responder e reagir às mensagens, e a galeria da sala
-- [x] v1.9: notificações do sistema e "Digitando…"
+- [x] v1.9: notificações do sistema, "Digitando…" e a linha "Novas mensagens"
 - [ ] Personalização: som de entrada, ícone do app
 - [ ] Depois: sala fixa, histórico local opcional, cancelamento de eco no AppImage e no `.deb`, testes em X11 e wlroots
 - [x] Antes da v1.0: melhorias de segurança da revisão de 2026-12-08 (link `harmony://` pede confirmação antes de entrar, nomes sem marcação e sem caracteres de controle, servidor da sala só aceita quem tem a chave e derruba conexões abusivas, túnel morre junto com o app, ferramentas do build do AppImage conferidas por hash; lista em `docs/contexto.md`)

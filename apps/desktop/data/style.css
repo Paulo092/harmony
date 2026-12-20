@@ -273,6 +273,10 @@ button.harmony-quote:hover label.harmony-muted { color: #ffffff; }
 .harmony-quote-arrow { color: #8b8f9c; }
 button.harmony-quote:hover .harmony-quote-arrow { color: @accent_color; }
 .harmony-quote-avatar label { font-size: 9px; min-height: 0; }
+/* Where the messages that came meanwhile start. */
+.harmony-unread { margin: 10px 0 2px 0; }
+.harmony-unread label { color: @accent_color; font-size: 0.8em; font-weight: 600; }
+.harmony-unread separator { background-color: alpha(@accent_bg_color, 0.45); min-height: 1px; }
 /* Who is writing: this high even when empty. */
 .harmony-typing { min-height: 18px; font-size: 0.8em; margin-bottom: 2px; }
 .harmony-reply-bar {
