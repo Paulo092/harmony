@@ -24,8 +24,8 @@ mod room_id;
 pub use card::{CARD_ID_LEN, Card, Holo, MAX_CARD_NUMBER, valid_card_id};
 pub use chat::{
     CHAT_CHANNEL, ChatError, ChatMessage, FILE_CHUNK_BYTES, FILES_CHANNEL, FileChunk,
-    MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, REACTIONS, check_file_size,
-    clean_file_name,
+    MAX_FILE_BYTES, MAX_FILE_NAME_CHARS, MAX_TEXT_CHARS, REACTIONS, TYPING_AGAIN, TYPING_LASTS,
+    check_file_size, clean_file_name,
 };
 pub use game::{
     Game, MAX_GAME_COVER_BYTES, MAX_GAME_NAME_CHARS, MAX_GAME_PLAYED_SECS, check_game_cover,

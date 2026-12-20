@@ -139,6 +139,9 @@ pub enum SessionControl {
         emoji: String,
         on: bool,
     },
+    /// We are writing a message, or stopped without sending it
+    /// ([`ChatMessage::Typing`]).
+    SetTyping(bool),
     /// Downloads a file `from` announced ([`ChatEvent::FileOffered`]).
     RequestFile {
         from: PeerId,
@@ -340,6 +343,8 @@ pub enum ChatEvent {
         emoji: String,
         on: bool,
     },
+    /// Someone is writing a message, or stopped ([`ChatMessage::Typing`]).
+    Typing { from: PeerId, on: bool },
     /// We offered a file: `id` is ours; `image` if it is a picture small
     /// enough to show, `video` if it is a video; `data` is the file itself,
     /// to show it here too.
@@ -518,6 +523,9 @@ fn typed(line: String) -> Option<SessionControl> {
             on: true,
         });
     }
+    if line == "/digitando" {
+        return Some(SessionControl::SetTyping(true));
+    }
     Some(SessionControl::SendChat {
         text: line,
         reply_to: None,
@@ -574,6 +582,8 @@ pub fn chat_line(event: &ChatEvent, names: &HashMap<PeerId, String>) -> Option<S
             from.as_ref().map_or_else(|| "você".into(), name),
             if *on { "reagiu com" } else { "tirou" },
         ),
+        ChatEvent::Typing { from, on: true } => format!("({} está digitando…)", name(from)),
+        ChatEvent::Typing { on: false, .. } => return None,
         ChatEvent::Rejected { reason } => format!("(mensagem não enviada: {reason})"),
         ChatEvent::Received {
             from,
@@ -1460,6 +1470,10 @@ impl Room {
             },
             ChatIncoming::Message {
                 from,
+                message: ChatMessage::Typing { on },
+            } => ChatEvent::Typing { from, on },
+            ChatIncoming::Message {
+                from,
                 message:
                     ChatMessage::File {
                         id,
@@ -1586,6 +1600,9 @@ impl Room {
                     stay.mesh.send_chat(m)
                 });
                 self.emit(RoomEvent::Chat(event));
+            }
+            SessionControl::SetTyping(on) => {
+                stay.mesh.send_chat(&ChatMessage::Typing { on });
             }
             SessionControl::React { to, emoji, on } => {
                 match ChatMessage::reaction(to, &emoji, on) {
@@ -2219,6 +2236,10 @@ mod tests {
         assert!(matches!(
             typed("/reagir 00000000000000ab 🔥"),
             Some(SessionControl::React { to: MessageId(0xab), emoji, on: true }) if emoji == "🔥"
+        ));
+        assert!(matches!(
+            typed("/digitando"),
+            Some(SessionControl::SetTyping(true))
         ));
         assert!(typed("/responder oi").is_none());
         assert!(typed("/reagir xyz 🔥").is_none());

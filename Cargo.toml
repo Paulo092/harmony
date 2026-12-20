@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/protocol", "crates/capture", "crates/audio-patchbay", "crates/media", "apps/signaling", "apps/desktop"]
 
 [workspace.package]
-version = "1.8.0"
+version = "1.9.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.92"

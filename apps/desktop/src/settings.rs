@@ -1,6 +1,7 @@
 //! What the app remembers between runs, in
 //! `$XDG_CONFIG_HOME/harmony/settings.ini` (a GLib key file), and the
-//! settings menu (the gear): sounds, the app's look and what others see.
+//! settings menu (the gear): sounds, notifications, the app's look and what
+//! others see.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use adw::prelude::*;
 use gtk::glib;
 use harmony_media::voice_fx::VoiceEffect;
 
+use crate::notify::Level;
 use crate::sounds::{self, Sound};
 use crate::widgets::{DEFAULT_ACCENT, from_rgba, label, parse_color, rgba, section};
 
@@ -17,6 +19,7 @@ const GROUP: &str = "sound";
 const LOOK: &str = "look";
 const PRIVACY: &str = "privacy";
 const VOICE: &str = "voice";
+const NOTIFY: &str = "notifications";
 /// Written this long after the last change: a slider changes many times a
 /// second while dragged.
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -48,6 +51,10 @@ pub(crate) struct SoundSettings {
     /// The last voice chosen in the voice changer, for its shortcut
     /// ([`crate::voice_changer`]).
     pub(crate) last_voice: Option<VoiceEffect>,
+    /// What becomes a desktop notification ([`crate::notify`]).
+    pub(crate) notify: Level,
+    /// Notifications say who, not what: they may show up in a transmission.
+    pub(crate) notify_hide_text: bool,
 }
 
 impl Default for SoundSettings {
@@ -63,6 +70,8 @@ impl Default for SoundSettings {
             link_previews: true,
             show_music: true,
             last_voice: None,
+            notify: Level::All,
+            notify_hide_text: false,
         }
     }
 }
@@ -145,6 +154,12 @@ fn load() -> SoundSettings {
             .string(VOICE, "last")
             .ok()
             .and_then(|id| VoiceEffect::from_id(&id));
+        sound.notify = keys
+            .string(NOTIFY, "show")
+            .ok()
+            .and_then(|id| Level::from_id(&id))
+            .unwrap_or_default();
+        sound.notify_hide_text = keys.boolean(NOTIFY, "hide-text").unwrap_or(false);
         sound.accent = keys
             .string(LOOK, "accent")
             .ok()
@@ -194,6 +209,8 @@ fn save(sound: &SoundSettings) -> Result<(), glib::Error> {
     keys.set_boolean(PRIVACY, "show-game", sound.show_game);
     keys.set_boolean(PRIVACY, "link-previews", sound.link_previews);
     keys.set_boolean(PRIVACY, "show-music", sound.show_music);
+    keys.set_string(NOTIFY, "show", sound.notify.id());
+    keys.set_boolean(NOTIFY, "hide-text", sound.notify_hide_text);
     if let Some(voice) = sound.last_voice {
         keys.set_string(VOICE, "last", voice.id());
     }
@@ -294,6 +311,60 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
             accent: None,
             ..sound()
         });
+    });
+
+    let notifications = section("Notificações");
+    notifications.set_margin_top(10);
+    content.append(&notifications);
+    let notify = gtk::DropDown::from_strings(&Level::ALL.map(Level::title));
+    notify.set_valign(gtk::Align::Center);
+    notify.set_selected(level_position(current.notify));
+    let notify_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let notify_label = label("Avisar", &[]);
+    notify_label.set_hexpand(true);
+    notify_row.append(&notify_label);
+    notify_row.append(&notify);
+    notify_row.set_tooltip_text(Some(
+        "Notificações do sistema, só quando a janela do Harmony não está em uso.",
+    ));
+    content.append(&notify_row);
+    let (hide_text_row, hide_text) =
+        switch_row("Esconder o texto das mensagens", current.notify_hide_text);
+    hide_text_row.set_tooltip_text(Some(
+        "Útil ao transmitir a tela inteira: quem assiste também vê as notificações.",
+    ));
+    hide_text_row.set_sensitive(current.notify != Level::Off);
+    content.append(&hide_text_row);
+    notify.connect_selected_notify(|choice| {
+        let level = usize::try_from(choice.selected())
+            .ok()
+            .and_then(|at| Level::ALL.get(at).copied());
+        if let Some(notify) = level {
+            set_sound(SoundSettings { notify, ..sound() });
+        }
+    });
+    hide_text.connect_active_notify(|switch| {
+        set_sound(SoundSettings {
+            notify_hide_text: switch.is_active(),
+            ..sound()
+        });
+    });
+    // Also from another window's menu.
+    let weak = (
+        notify.downgrade(),
+        hide_text_row.downgrade(),
+        hide_text.downgrade(),
+    );
+    watch_sound(move |s| {
+        let (Some(notify), Some(row), Some(hide_text)) =
+            (weak.0.upgrade(), weak.1.upgrade(), weak.2.upgrade())
+        else {
+            return false;
+        };
+        notify.set_selected(level_position(s.notify));
+        row.set_sensitive(s.notify != Level::Off);
+        hide_text.set_active(s.notify_hide_text);
+        true
     });
 
     let look = section("Aparência");
@@ -458,10 +529,15 @@ pub(crate) fn sound_button() -> gtk::MenuButton {
     let popover = gtk::Popover::builder().child(&content).build();
     gtk::MenuButton::builder()
         .icon_name("preferences-system-symbolic")
-        .tooltip_text("Configurações: sons, aparência e privacidade")
+        .tooltip_text("Configurações: sons, notificações, aparência e privacidade")
         .css_classes(["flat"])
         .popover(&popover)
         .build()
+}
+
+fn level_position(level: Level) -> u32 {
+    let at = Level::ALL.iter().position(|l| *l == level);
+    at.and_then(|at| u32::try_from(at).ok()).unwrap_or(0)
 }
 
 /// 0 to 100 %, without a number (the position says enough).

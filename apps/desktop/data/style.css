@@ -273,6 +273,8 @@ button.harmony-quote:hover label.harmony-muted { color: #ffffff; }
 .harmony-quote-arrow { color: #8b8f9c; }
 button.harmony-quote:hover .harmony-quote-arrow { color: @accent_color; }
 .harmony-quote-avatar label { font-size: 9px; min-height: 0; }
+/* Who is writing: this high even when empty. */
+.harmony-typing { min-height: 18px; font-size: 0.8em; margin-bottom: 2px; }
 .harmony-reply-bar {
   background-color: #24252b;
   border-radius: 8px;

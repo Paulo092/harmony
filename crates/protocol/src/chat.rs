@@ -11,6 +11,8 @@
 //! file never holds text messages back. `file-gone` answers a request for a
 //! file the sender no longer has.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use crate::card::Card;
@@ -41,6 +43,12 @@ pub const FILE_CHUNK_BYTES: usize = 16 * 1024;
 /// The reactions there are, in the order they are offered. A fixed list:
 /// what others send ends up on our screen.
 pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
+
+/// How often someone still writing says so again ([`ChatMessage::Typing`]).
+/// Not often: earlier versions log each message they do not know.
+pub const TYPING_AGAIN: Duration = Duration::from_secs(10);
+/// How long someone counts as writing after last saying so.
+pub const TYPING_LASTS: Duration = Duration::from_secs(15);
 
 /// Characters that change the direction of the text around them: a name
 /// could use them to hide its real extension (`foto\u{202e}gnp.exe`).
@@ -138,6 +146,11 @@ pub enum ChatMessage {
         emoji: String,
         on: bool,
     },
+    /// From 1.9: the sender is writing a message, or stopped without
+    /// sending it (`on` false). Said again every [`TYPING_AGAIN`] while it
+    /// goes on; whoever receives forgets it after [`TYPING_LASTS`], and as
+    /// soon as a text of theirs comes. Earlier versions ignore it.
+    Typing { on: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -429,6 +442,13 @@ mod tests {
     fn voice_effect_round_trip() {
         let on = ChatMessage::VoiceEffect { on: true };
         assert_eq!(on.to_json(), r#"{"type":"voice-effect","on":true}"#);
+        assert_eq!(ChatMessage::from_json(&on.to_json()), Ok(on));
+    }
+
+    #[test]
+    fn typing_round_trip() {
+        let on = ChatMessage::Typing { on: true };
+        assert_eq!(on.to_json(), r#"{"type":"typing","on":true}"#);
         assert_eq!(ChatMessage::from_json(&on.to_json()), Ok(on));
     }
 

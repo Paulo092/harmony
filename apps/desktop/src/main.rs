@@ -18,6 +18,7 @@ mod games;
 mod link_preview;
 mod listening;
 mod logfile;
+mod notify;
 mod playing;
 mod profile;
 mod relay;

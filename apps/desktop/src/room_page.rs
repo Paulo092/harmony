@@ -14,15 +14,18 @@ use gtk::{gdk, glib};
 use harmony_media::gst;
 use harmony_media::session::{ChatEvent, RoomEnd, RoomEvent, SessionControl, WatchEnd, WatchState};
 use harmony_media::voice::Microphone;
-use harmony_protocol::{PeerId, RoomId};
+use harmony_protocol::{MessageId, PeerId, RoomId};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::chat_message::snippet;
 use crate::chat_panel::ChatPanel;
 use crate::faces::{self, Who};
 use crate::games::{self, GameSpot, GamesPanel};
+use crate::notify::{Notifier, Topic};
 use crate::profile;
 use crate::relay::LinkState;
 use crate::room::{self, RoomOptions, RoomUpdate};
+use crate::settings;
 use crate::share::{self, AudioChoice, ShareHandle, ShareOptions, ShareUpdate};
 use crate::sounds::{self, Sound};
 use crate::tips::{TIP_SECONDS, Tips};
@@ -68,6 +71,8 @@ struct Summary {
 
 struct Room {
     ui: Ui,
+    /// Desktop notifications, while the window is not in use.
+    notifier: Rc<Notifier>,
     controls: UnboundedSender<SessionControl>,
     me: Cell<Option<PeerId>>,
     host: Cell<Option<PeerId>>,
@@ -506,8 +511,21 @@ pub(crate) fn room_page(ui: &Ui, options: RoomOptions) -> adw::NavigationPage {
         move |_| dialog.present(Some(&window))
     });
 
+    let notifier = Notifier::new(&ui.window, {
+        let (chat, games) = (chat.clone(), games_button.downgrade());
+        move |topic| {
+            // Leads to the message: the games may be in the chat's place.
+            if topic != Topic::Room {
+                if let Some(games) = games.upgrade() {
+                    games.set_active(false);
+                }
+                chat.focus_entry();
+            }
+        }
+    });
     let room = Rc::new(Room {
         ui: ui.clone(),
+        notifier,
         controls,
         me: Cell::new(None),
         host: Cell::new(None),
@@ -762,7 +780,7 @@ impl Room {
                 self.refresh_hint();
             }
             RoomEvent::Joined { me, host, invite } => {
-                self.waiting_link.set(false);
+                let waited = self.waiting_link.replace(false);
                 sounds::play(if self.reconnecting.replace(false) {
                     Sound::Reconnected
                 } else {
@@ -772,6 +790,11 @@ impl Room {
                     }
                     Sound::YouJoined
                 });
+                // It may have taken minutes: they went to do something else.
+                if waited {
+                    self.notifier
+                        .tell(None, Topic::Room, "Você entrou na sala", "");
+                }
                 if self.advise_headphones.replace(false) {
                     self.ui.toast_for(
                         "Use fone de ouvido: neste computador não há cancelamento de eco, \
@@ -810,6 +833,8 @@ impl Room {
                     .set_live(Some(peer), self.tiles.borrow().contains_key(&peer));
                 if arrived && !self.reconnecting.get() {
                     sounds::play(Sound::PeerJoined);
+                    let title = format!("{name} entrou na sala");
+                    self.notifier.tell(Some(peer), Topic::Room, &title, "");
                 }
                 if arrived {
                     self.chat.joined(peer, &name);
@@ -858,6 +883,10 @@ impl Room {
                     } else {
                         Sound::ShareEnded
                     });
+                }
+                if sharing && !self.tiles.borrow().contains_key(&peer) {
+                    let title = format!("{} começou a transmitir", self.name(peer));
+                    self.notifier.tell(Some(peer), Topic::Room, &title, "");
                 }
                 self.voice.set_live(Some(peer), sharing);
                 if sharing {
@@ -938,12 +967,74 @@ impl Room {
                         self.ui.toast(&text);
                     }
                 }
+                self.notify_chat(&event);
                 self.chat.update(&event);
             }
         }
     }
 
+    /// The chat's news as a desktop notification.
+    fn notify_chat(&self, event: &ChatEvent) {
+        let hide = settings::sound().notify_hide_text;
+        let message = |from: &PeerId, reply_to: &Option<MessageId>, text: String| {
+            let name = self.name(*from);
+            let to_us = reply_to.is_some_and(|mid| self.chat.own_message(mid).is_some());
+            let (topic, title) = if to_us {
+                (Topic::Reply, format!("{name} respondeu a você"))
+            } else {
+                (Topic::Message, name)
+            };
+            // Hidden, the title of a reply already says it all.
+            let text = if hide && to_us { "" } else { &text };
+            self.notifier.tell(Some(*from), topic, &title, text);
+        };
+        match event {
+            ChatEvent::Received {
+                from,
+                text,
+                reply_to,
+                ..
+            } => {
+                let text = if hide {
+                    "Nova mensagem".to_owned()
+                } else {
+                    snippet(text)
+                };
+                message(from, reply_to, text);
+            }
+            ChatEvent::FileOffered {
+                from,
+                name,
+                reply_to,
+                ..
+            } => {
+                let text = if hide {
+                    "Enviou um arquivo".to_owned()
+                } else {
+                    format!("Enviou {name}")
+                };
+                message(from, reply_to, text);
+            }
+            ChatEvent::Reaction {
+                from: Some(from),
+                to,
+                emoji,
+                on: true,
+            } => {
+                let Some(ours) = self.chat.own_message(*to) else {
+                    return;
+                };
+                let title = format!("{} reagiu com {emoji}", self.name(*from));
+                let line = if hide { "" } else { &ours };
+                self.notifier
+                    .tell(Some(*from), Topic::Reaction, &title, line);
+            }
+            _ => {}
+        }
+    }
+
     fn finished(&self, result: Result<RoomEnd, String>) {
+        self.notifier.finish();
         faces::forget_everyone();
         if let Some(handler) = self.fullscreen_handler.borrow_mut().take() {
             self.ui.window.disconnect(handler);
@@ -1134,7 +1225,9 @@ impl Room {
                 Some(LinkState::Preparing | LinkState::NotResponding)
             )
         {
-            self.ui.toast("O link do convite está pronto");
+            let ready = "O link do convite está pronto";
+            self.ui.toast(ready);
+            self.notifier.tell(None, Topic::Room, ready, "");
         }
         self.refresh_hint();
         self.refresh_invite_view();

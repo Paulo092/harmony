@@ -24,7 +24,8 @@ use gtk::{gdk, gio, glib};
 use harmony_media::clip::is_video;
 use harmony_media::session::{ChatEvent, LinkPreview, SessionControl, file_size};
 use harmony_protocol::{
-    MAX_FILE_BYTES, MAX_TEXT_CHARS, MessageId, PeerId, find_links, image_info, is_link,
+    MAX_FILE_BYTES, MAX_TEXT_CHARS, MessageId, PeerId, TYPING_AGAIN, TYPING_LASTS, find_links,
+    image_info, is_link,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -52,6 +53,8 @@ const FILE_CARD_WIDTH: i32 = 280;
 const LINK_CARD_WIDTH: i32 = 420;
 /// Messages with links that a preview may still come for.
 const LINK_SLOTS: usize = 50;
+/// Without a key for this long, we are no longer writing.
+const TYPING_PAUSE: Duration = Duration::from_secs(5);
 
 /// A message with links, where their preview goes when it comes.
 struct LinkSlot {
@@ -221,6 +224,14 @@ struct Inner {
     group: RefCell<Option<Group>>,
     files: RefCell<HashMap<FileKey, FileView>>,
     link_slots: RefCell<VecDeque<LinkSlot>>,
+    /// "Bia está digitando…", over the entry; always there, so that nothing
+    /// moves when it changes.
+    typing: gtk::Label,
+    /// Who is writing, and until when that holds.
+    typers: RefCell<Vec<(PeerId, Instant)>>,
+    /// When we last told the room we are writing (`None`: we are not).
+    typing_told: Cell<Option<Instant>>,
+    typing_pause: RefCell<Option<glib::SourceId>>,
 }
 
 #[derive(Clone)]
@@ -246,6 +257,8 @@ impl ChatPanel {
             .build();
         list.set_placeholder(Some(&placeholder));
         set_margins(&list, 12, 16);
+        // The line of who is writing comes next.
+        list.set_margin_bottom(0);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
@@ -289,7 +302,11 @@ impl ChatPanel {
             .orientation(gtk::Orientation::Vertical)
             .css_classes(["harmony-chat"])
             .build();
+        let typing = label("", &["harmony-muted", "harmony-typing"]);
+        typing.set_margin_start(18);
+        typing.set_margin_end(18);
         root.append(&scroller);
+        root.append(&typing);
         root.append(&reply_bar);
         root.append(&compose);
 
@@ -314,6 +331,10 @@ impl ChatPanel {
             group: RefCell::default(),
             files: RefCell::default(),
             link_slots: RefCell::default(),
+            typing,
+            typers: RefCell::default(),
+            typing_told: Cell::new(None),
+            typing_pause: RefCell::default(),
         });
 
         // Closures hold the panel weakly: its widgets hold the closures.
@@ -321,6 +342,12 @@ impl ChatPanel {
         entry.connect_activate(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.submit();
+            }
+        });
+        let weak = Rc::downgrade(&inner);
+        entry.connect_changed(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                inner.wrote();
             }
         });
         let weak = Rc::downgrade(&inner);
@@ -354,6 +381,13 @@ impl ChatPanel {
 
     pub fn focus_entry(&self) {
         self.inner.entry.grab_focus();
+    }
+
+    /// What message `mid` says, if it is ours.
+    pub fn own_message(&self, mid: MessageId) -> Option<String> {
+        let messages = self.inner.messages.borrow();
+        let message = messages.get(&mid)?;
+        message.author.is_none().then(|| message.snippet.clone())
     }
 
     /// Opens "Galeria da sala".
@@ -392,6 +426,7 @@ impl ChatPanel {
             message.left(peer);
         }
         self.inner.refresh_gallery();
+        self.inner.typing(peer, false);
         if let Some(name) = name {
             self.inner.notice(&format!("{name} saiu da sala"));
         }
@@ -426,8 +461,10 @@ impl ChatPanel {
                     mid: *mid,
                     reply_to: *reply_to,
                 };
+                inner.typing(*from, false);
                 inner.message(Some(*from), text, refs, None);
             }
+            ChatEvent::Typing { from, on } => inner.typing(*from, *on),
             ChatEvent::Reaction {
                 from,
                 to,
@@ -509,6 +546,16 @@ impl ChatPanel {
 
 const NOBODY: &str = "Ninguém conectado recebeu";
 
+/// Who is writing (pt-BR); empty when nobody is.
+fn typing_text(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{one} está digitando…"),
+        [one, other] => format!("{one} e {other} estão digitando…"),
+        _ => "Várias pessoas estão digitando…".into(),
+    }
+}
+
 /// What a file is, by its sender's hints.
 fn kind(image: bool, video: bool) -> Kind {
     match (image, video) {
@@ -526,8 +573,77 @@ impl Inner {
                 text: text.to_string(),
                 reply_to: self.take_reply(),
             });
+            // The message itself says we are done.
+            self.stop_writing(false);
             self.entry.set_text("");
         }
+    }
+
+    // --------------------------------------------------------- typing ----
+
+    /// The entry changed: the room hears that we are writing, now and then,
+    /// and that we stopped.
+    fn wrote(self: &Rc<Self>) {
+        if self.entry.text().trim().is_empty() {
+            self.stop_writing(true);
+            return;
+        }
+        if self
+            .typing_told
+            .get()
+            .is_none_or(|told| told.elapsed() >= TYPING_AGAIN)
+        {
+            self.typing_told.set(Some(Instant::now()));
+            let _ = self.controls.send(SessionControl::SetTyping(true));
+        }
+        let weak = Rc::downgrade(self);
+        let pause = glib::timeout_add_local_once(TYPING_PAUSE, move || {
+            if let Some(inner) = weak.upgrade() {
+                // It ran: nothing left to remove.
+                inner.typing_pause.take();
+                inner.stop_writing(true);
+            }
+        });
+        if let Some(before) = self.typing_pause.replace(Some(pause)) {
+            before.remove();
+        }
+    }
+
+    fn stop_writing(&self, tell: bool) {
+        if let Some(pause) = self.typing_pause.take() {
+            pause.remove();
+        }
+        if self.typing_told.take().is_some() && tell {
+            let _ = self.controls.send(SessionControl::SetTyping(false));
+        }
+    }
+
+    /// `peer` is writing, or stopped.
+    fn typing(self: &Rc<Self>, peer: PeerId, on: bool) {
+        self.typers.borrow_mut().retain(|(who, _)| *who != peer);
+        if on {
+            let until = Instant::now() + TYPING_LASTS;
+            self.typers.borrow_mut().push((peer, until));
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(TYPING_LASTS, move || {
+                if let Some(inner) = weak.upgrade() {
+                    let now = Instant::now();
+                    inner.typers.borrow_mut().retain(|(_, until)| *until > now);
+                    inner.show_typing();
+                }
+            });
+        }
+        self.show_typing();
+    }
+
+    fn show_typing(&self) {
+        let names: Vec<String> = self
+            .typers
+            .borrow()
+            .iter()
+            .map(|(peer, _)| self.name(*peer))
+            .collect();
+        self.typing.set_label(&typing_text(&names));
     }
 
     fn window(&self) -> Option<gtk::Window> {
